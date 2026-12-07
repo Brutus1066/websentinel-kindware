@@ -1,6 +1,7 @@
 //! SQLite storage. Every change to advisories is transactional, and a sync
 //! position is saved together with the data it covers.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::clock::stamp;
-use crate::domain::{Candidate, Evidence, KevEntry, Score, Technology};
+use crate::domain::{Affected, Basis, Candidate, Evidence, KevEntry, Score, Technology};
 
 const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
 
@@ -46,6 +47,27 @@ pub struct AdvisoryRow {
     pub technologies: Vec<String>,
     pub kev_added: Option<String>,
     pub scores: Vec<Score>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Details {
+    pub summary: String,
+    pub upstream_status: Option<String>,
+    pub first_seen: String,
+    pub affected: Vec<Affected>,
+    /// (url, kind)
+    pub references: Vec<(String, String)>,
+    /// (event kind, time), oldest first
+    pub history: Vec<(String, String)>,
+    pub exploited: Option<Exploited>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Exploited {
+    pub date_added: String,
+    pub due_date: Option<String>,
+    pub required_action: String,
+    pub ransomware: String,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +379,97 @@ impl Storage {
              WHERE a.canonical_id = ?1 ORDER BY e.id",
         )?;
         let rows = query.query_map([cve], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Everything stored about one advisory beyond its list row.
+    pub fn details(&self, cve: &str) -> Result<Option<Details>> {
+        let found: Option<(i64, String, Option<String>, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, summary, upstream_status, first_seen FROM advisories
+                 WHERE canonical_id = ?1",
+                [cve],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((id, summary, upstream_status, first_seen)) = found else {
+            return Ok(None);
+        };
+
+        let mut query = self.conn.prepare(
+            "SELECT product_key, basis, issuer, range_json, conditions_json
+             FROM affected_ranges WHERE advisory_id = ?1 ORDER BY product_key, basis DESC, id",
+        )?;
+        let mut rows = query.query([id])?;
+        let mut affected = Vec::new();
+        while let Some(r) = rows.next()? {
+            let product: String = r.get(0)?;
+            let basis: String = r.get(1)?;
+            let range: String = r.get(3)?;
+            let conditions: Option<String> = r.get(4)?;
+            affected.push(Affected {
+                product: Technology::from_key(&product)
+                    .with_context(|| format!("unknown product {product} in the database"))?,
+                basis: if basis == "cpe" {
+                    Basis::Cpe
+                } else {
+                    Basis::Vendor
+                },
+                issuer: r.get(2)?,
+                range: serde_json::from_str(&range)?,
+                conditions: conditions.map(|c| serde_json::from_str(&c)).transpose()?,
+            });
+        }
+
+        let mut query = self.conn.prepare(
+            "SELECT url, kind FROM advisory_references WHERE advisory_id = ?1 ORDER BY kind, url",
+        )?;
+        let references = query
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let mut query = self
+            .conn
+            .prepare("SELECT kind, created_at FROM events WHERE advisory_id = ?1 ORDER BY id")?;
+        let history = query
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let exploited = self
+            .conn
+            .query_row(
+                "SELECT date_added, due_date, required_action, ransomware FROM kev WHERE cve = ?1",
+                [cve],
+                |r| {
+                    Ok(Exploited {
+                        date_added: r.get(0)?,
+                        due_date: r.get(1)?,
+                        required_action: r.get(2)?,
+                        ransomware: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        Ok(Some(Details {
+            summary,
+            upstream_status,
+            first_seen,
+            affected,
+            references,
+            history,
+            exploited,
+        }))
+    }
+
+    /// Ids of advisories with an event at or after `since`.
+    pub fn changed_since(&self, since: DateTime<Utc>) -> Result<HashSet<String>> {
+        let mut query = self.conn.prepare(
+            "SELECT DISTINCT a.canonical_id FROM events e
+             JOIN advisories a ON a.id = e.advisory_id WHERE e.created_at >= ?1",
+        )?;
+        let rows = query.query_map([stamp(since)], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

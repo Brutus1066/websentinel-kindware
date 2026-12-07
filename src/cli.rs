@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
 
@@ -18,6 +18,7 @@ use crate::demo;
 use crate::domain::Technology;
 use crate::http::HttpsTransport;
 use crate::policy::{self, Verdict};
+use crate::report::{self, Entry, Format, Report};
 use crate::storage::{AdvisoryRow, Storage};
 use crate::text::clean;
 
@@ -48,6 +49,9 @@ enum Command {
     /// Look at stored advisories
     #[command(subcommand)]
     Advisory(AdvisoryCommand),
+    /// Write a report as Markdown, BBCode, HTML, CSV or JSON
+    #[command(subcommand)]
+    Report(ReportCommand),
     /// Look at where the data comes from
     #[command(subcommand)]
     Sources(SourcesCommand),
@@ -59,6 +63,43 @@ enum Command {
 enum AdvisoryCommand {
     /// List advisories that pass your policy, newest first
     List(ListArgs),
+    /// Show everything stored about one advisory
+    Show {
+        /// For example CVE-2024-4577
+        id: String,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReportCommand {
+    /// Advisories that are new or changed recently
+    Daily {
+        /// How far back to look
+        #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..=8760))]
+        hours: u32,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+    /// Every advisory that passes your policy
+    Export {
+        #[command(flatten)]
+        output: OutputArgs,
+    },
+}
+
+#[derive(Args)]
+struct OutputArgs {
+    #[arg(long, value_enum, default_value = "markdown")]
+    format: Format,
+    /// Write to this file instead of the screen
+    #[arg(long, value_name = "FILE")]
+    output: Option<PathBuf>,
+    /// Replace the file if it already exists
+    #[arg(long, requires = "output")]
+    force: bool,
 }
 
 #[derive(Subcommand)]
@@ -126,7 +167,7 @@ fn execute(cli: &Cli) -> Result<u8> {
     let mut out = std::io::stdout().lock();
     match &cli.command {
         Command::Init | Command::Sync | Command::Doctor if cli.demo => {
-            bail!("--demo only works with `advisory` and `sources`")
+            bail!("--demo only works with `advisory`, `report` and `sources`")
         }
         Command::Init => init(&paths, &mut out),
         Command::Sync => sync(&paths, &mut out),
@@ -134,6 +175,14 @@ fn execute(cli: &Cli) -> Result<u8> {
         Command::Advisory(AdvisoryCommand::List(args)) => {
             let (config, store) = load(cli, &paths)?;
             list(args, config, &store, cli.demo, &mut out)
+        }
+        Command::Advisory(AdvisoryCommand::Show { id, json }) => {
+            let (config, store) = load(cli, &paths)?;
+            show(id, *json, &config, &store, cli.demo, &mut out)
+        }
+        Command::Report(command) => {
+            let (config, store) = load(cli, &paths)?;
+            write_report(command, &config, &store, cli.demo, &mut out)
         }
         Command::Sources(SourcesCommand::Status { json }) => {
             let (config, store) = load(cli, &paths)?;
@@ -349,6 +398,239 @@ fn list(
         writeln!(out, "{}", source.line())?;
     }
     Ok(0)
+}
+
+fn show(
+    id: &str,
+    as_json: bool,
+    config: &Config,
+    store: &Storage,
+    demo: bool,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let id = id.trim().to_ascii_uppercase();
+    let row = store.advisories()?.into_iter().find(|r| r.id == id);
+    let (Some(row), Some(details)) = (row, store.details(&id)?) else {
+        bail!(
+            "{} is not stored here. That does not prove it does not affect you.",
+            clean(&id, 40)
+        );
+    };
+    let verdict = policy::evaluate(
+        &row.scores,
+        row.kev_added.is_some(),
+        row.rejected,
+        &config.policy,
+    );
+    if as_json {
+        let mut document = advisory_json(&(row, verdict));
+        document["schema_version"] = json!(1);
+        document["synthetic"] = json!(demo);
+        document["summary"] = json!(details.summary);
+        document["upstream_status"] = json!(details.upstream_status);
+        document["affected"] = json!(details.affected);
+        document["known_exploited"] = json!(details.exploited);
+        document["references"] = details
+            .references
+            .iter()
+            .map(|(url, kind)| json!({ "url": url, "kind": kind }))
+            .collect();
+        document["history"] = details
+            .history
+            .iter()
+            .map(|(kind, at)| json!({ "kind": kind, "at": at }))
+            .collect();
+        writeln!(out, "{document:#}")?;
+        return Ok(0);
+    }
+
+    if demo {
+        writeln!(out, "DEMO: this advisory is made up.\n")?;
+    }
+    writeln!(out, "{}  {}", row.id, row.title)?;
+    writeln!(
+        out,
+        "Severity    {} {}",
+        verdict.severity.label(),
+        verdict.score.map_or(String::new(), |s| format!("{s:.1}"))
+    )?;
+    writeln!(out, "Why         {}", verdict.reasons.join("; "))?;
+    writeln!(out, "Technology  {}", row.technologies.join(", "))?;
+    writeln!(
+        out,
+        "Published   {}",
+        row.published.as_deref().unwrap_or("unknown")
+    )?;
+    writeln!(out, "First seen  {}", details.first_seen)?;
+    if let Some(status) = &details.upstream_status {
+        writeln!(out, "NVD status  {status}")?;
+    }
+    if let Some(kev) = &details.exploited {
+        writeln!(
+            out,
+            "\nEXPLOITED, according to CISA since {}",
+            kev.date_added
+        )?;
+        writeln!(out, "  Action: {}", wrap(&kev.required_action, 10))?;
+        writeln!(out, "  Ransomware use: {}", kev.ransomware)?;
+    }
+    writeln!(out, "\n{}", wrap(&details.summary, 0))?;
+
+    writeln!(out, "\nAffected versions, as stated by the sources:")?;
+    let affected = report::describe_all(&details.affected);
+    if affected.is_empty() {
+        writeln!(out, "  not stated yet")?;
+    }
+    for line in affected {
+        writeln!(out, "  {line}")?;
+    }
+    if !row.scores.is_empty() {
+        writeln!(out, "\nScores:")?;
+        for s in &row.scores {
+            writeln!(out, "  {:.1}  CVSS {}  by {}", s.score, s.scheme, s.issuer)?;
+        }
+    }
+    if !details.references.is_empty() {
+        writeln!(out, "\nFixes and vendor notices:")?;
+        for (url, kind) in &details.references {
+            writeln!(out, "  {kind:<10} {url}")?;
+        }
+    }
+    writeln!(out, "\nHistory:")?;
+    for (kind, at) in &details.history {
+        writeln!(out, "  {at}  {}", kind.replace('_', " "))?;
+    }
+    for source in source_states(config, store, Utc::now())? {
+        writeln!(out, "{}", source.line())?;
+    }
+    Ok(0)
+}
+
+/// Breaks long text into lines, indenting all but the first.
+fn wrap(text: &str, indent: usize) -> String {
+    let mut out = String::new();
+    let mut column = indent;
+    for word in text.split_whitespace() {
+        let length = word.chars().count();
+        if column > indent && column + 1 + length > 90 {
+            out.push('\n');
+            out.push_str(&" ".repeat(indent));
+            column = indent;
+        } else if column > indent {
+            out.push(' ');
+            column += 1;
+        }
+        out.push_str(word);
+        column += length;
+    }
+    out
+}
+
+fn write_report(
+    command: &ReportCommand,
+    config: &Config,
+    store: &Storage,
+    demo: bool,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let now = Utc::now();
+    let (title, since, output) = match command {
+        ReportCommand::Daily { hours, output } => (
+            format!("WebSentinel: changes in the last {hours} hours"),
+            Some(now - TimeDelta::hours((*hours).into())),
+            output,
+        ),
+        ReportCommand::Export { output } => {
+            ("WebSentinel: current advisories".into(), None, output)
+        }
+    };
+    let changed = since.map(|t| store.changed_since(t)).transpose()?;
+    let watched = config.watch.technologies();
+    let mut entries = Vec::new();
+    for row in store.advisories()? {
+        let matches = watched
+            .iter()
+            .any(|t| row.technologies.iter().any(|key| key == t.key()));
+        if !matches || changed.as_ref().is_some_and(|ids| !ids.contains(&row.id)) {
+            continue;
+        }
+        let verdict = policy::evaluate(
+            &row.scores,
+            row.kev_added.is_some(),
+            row.rejected,
+            &config.policy,
+        );
+        // A withdrawal is news in a daily report, even though it is hidden elsewhere.
+        if !verdict.included && !(row.rejected && changed.is_some()) {
+            continue;
+        }
+        let Some(details) = store.details(&row.id)? else {
+            continue;
+        };
+        entries.push(Entry {
+            severity: verdict.severity.label().into(),
+            score: verdict.score,
+            reasons: verdict.reasons,
+            affected: report::describe_all(&details.affected),
+            links: details.references,
+            id: row.id,
+            title: row.title,
+            exploited_since: row.kev_added,
+            technologies: row.technologies,
+            published: row.published,
+        });
+    }
+    // Most urgent first.
+    entries.sort_by(|a, b| {
+        b.exploited_since
+            .is_some()
+            .cmp(&a.exploited_since.is_some())
+            .then(b.score.unwrap_or(10.1).total_cmp(&a.score.unwrap_or(10.1)))
+            .then(b.published.cmp(&a.published))
+    });
+    let text = report::render(
+        &Report {
+            title,
+            generated_at: stamp(now),
+            synthetic: demo,
+            sources: source_states(config, store, now)?
+                .iter()
+                .map(SourceState::line)
+                .collect(),
+            entries,
+        },
+        output.format,
+    );
+    match &output.output {
+        Some(path) => {
+            save(path, &text, output.force)?;
+            writeln!(out, "Wrote {}", path.display())?;
+        }
+        None => out.write_all(text.as_bytes())?,
+    }
+    Ok(0)
+}
+
+/// Writes a whole file or nothing, and replaces one only when told to.
+fn save(path: &Path, text: &str, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!(
+            "{} already exists; add --force to replace it",
+            path.display()
+        );
+    }
+    let mut name = path
+        .file_name()
+        .context("that is not a file name")?
+        .to_owned();
+    name.push(".part");
+    let part = path.with_file_name(name);
+    std::fs::write(&part, text)
+        .and_then(|()| std::fs::rename(&part, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn advisory_json((row, verdict): &(AdvisoryRow, Verdict)) -> serde_json::Value {

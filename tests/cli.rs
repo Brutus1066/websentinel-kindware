@@ -94,3 +94,41 @@ fn demo_follows_the_policy_and_saves_nothing() {
     assert_eq!(json["advisories"][0]["score"], serde_json::Value::Null);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn show_and_reports_work_and_never_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let show = stdout(&run(
+        dir.path(),
+        &["--demo", "advisory", "show", "cve-1900-0002"],
+    ));
+    assert!(show.contains("EXPLOITED"), "{show}");
+    assert!(
+        show.contains("nginx from 1.0.0 before 1.99.0 (NVD)"),
+        "{show}"
+    );
+    let missing = run(dir.path(), &["--demo", "advisory", "show", "CVE-1900-7777"]);
+    assert_eq!(missing.status.code(), Some(1));
+
+    let file = dir.path().join("report.html");
+    let name = file.to_str().unwrap();
+    let args = [
+        "--demo", "report", "daily", "--format", "html", "--output", name,
+    ];
+    assert_eq!(run(dir.path(), &args).status.code(), Some(0));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("DEMO"));
+    std::fs::write(&file, "mine").unwrap();
+    assert_eq!(run(dir.path(), &args).status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    let mut forced = args.to_vec();
+    forced.push("--force");
+    assert_eq!(run(dir.path(), &forced).status.code(), Some(0));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    let export = stdout(&run(dir.path(), &["--demo", "report", "export"]));
+    let first = export.lines().find(|l| l.starts_with("## CVE")).unwrap();
+    assert!(
+        first.contains("CVE-1900-0002"),
+        "exploited comes first: {first}"
+    );
+}

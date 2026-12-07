@@ -7,7 +7,7 @@ use crate::domain::Score;
 
 const NVD: &str = "nvd@nist.gov";
 /// CISA's enrichment programme, as identified in CVE and NVD records.
-const CISA_ADP: &str = "134c704f-9b21-4f2e-91b3-4a467353bcc0";
+pub(crate) const CISA_ADP: &str = "134c704f-9b21-4f2e-91b3-4a467353bcc0";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Verdict {

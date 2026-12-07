@@ -9,6 +9,7 @@ pub mod domain;
 pub mod http;
 pub mod policy;
 pub mod products;
+pub mod report;
 pub mod sources;
 pub mod storage;
 pub mod text;
