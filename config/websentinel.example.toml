@@ -1,0 +1,28 @@
+# WebSentinel configuration
+schema_version = 1
+
+[policy]
+# Show advisories scoring this or higher (CVSS, 0.0 to 10.0).
+minimum_cvss = 7.0
+# Show anything CISA confirms is being exploited, whatever its score.
+always_include_kev = true
+# Show matching advisories that nobody has scored yet.
+include_unscored = true
+
+[watch]
+# Choose from: php, apache-httpd, nginx
+technologies = ["php", "apache-httpd", "nginx"]
+# How far back the first sync looks.
+initial_backfill_days = 30
+
+[sources.nvd]
+enabled = true
+# Warn when the last successful sync is older than this.
+stale_after_hours = 24
+# Optional. The NAME of an environment variable holding a free NVD API key,
+# which makes syncing faster. Never put the key itself in this file.
+api_key_env = "WEBSENTINEL_NVD_KEY"
+
+[sources.kev]
+enabled = true
+stale_after_hours = 24

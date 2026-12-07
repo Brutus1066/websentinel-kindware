@@ -1,0 +1,50 @@
+[
+  { "cve": {
+    "id": "CVE-1900-0001", "published": "2026-12-05T10:00:00.000", "lastModified": "2026-12-06T10:00:00.000",
+    "vulnStatus": "Awaiting Analysis",
+    "descriptions": [{ "lang": "en", "value": "DEMO: critical flaw in PHP 8.2 when used as CGI on Windows." }],
+    "affected": [{ "source": "vendor@example.com", "affectedData": [{
+      "vendor": "PHP Group", "product": "PHP", "defaultStatus": "unaffected", "modules": ["CGI"], "platforms": ["Windows"],
+      "versions": [{ "version": "8.2.0", "lessThan": "8.2.99", "versionType": "semver", "status": "affected" }] }] }],
+    "metrics": { "cvssMetricV31": [{ "source": "vendor@example.com", "type": "Secondary",
+      "cvssData": { "version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "baseScore": 9.8 } }] }
+  } },
+  { "cve": {
+    "id": "CVE-1900-0002", "published": "2026-11-20T10:00:00.000", "lastModified": "2026-12-01T10:00:00.000",
+    "vulnStatus": "Analyzed",
+    "descriptions": [{ "lang": "en", "value": "DEMO: medium flaw in nginx that is known to be exploited." }],
+    "metrics": { "cvssMetricV31": [{ "source": "nvd@nist.gov", "type": "Primary",
+      "cvssData": { "version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N", "baseScore": 5.3 } }] },
+    "configurations": [{ "nodes": [{ "operator": "OR", "negate": false, "cpeMatch": [{
+      "vulnerable": true, "criteria": "cpe:2.3:a:f5:nginx_open_source:*:*:*:*:*:*:*:*",
+      "versionStartIncluding": "1.0.0", "versionEndExcluding": "1.99.0", "matchCriteriaId": "DEMO" }] }] }]
+  } },
+  { "cve": {
+    "id": "CVE-1900-0003", "published": "2026-12-06T10:00:00.000", "lastModified": "2026-12-06T10:00:00.000",
+    "vulnStatus": "Received",
+    "descriptions": [{ "lang": "en", "value": "DEMO: Apache HTTP Server notice that has no score yet." }],
+    "affected": [{ "source": "vendor@example.com", "affectedData": [{
+      "vendor": "Apache Software Foundation", "product": "Apache HTTP Server", "defaultStatus": "unaffected",
+      "versions": [{ "version": "2.4.0", "lessThanOrEqual": "2.4.99", "versionType": "semver", "status": "affected" }] }] }]
+  } },
+  { "cve": {
+    "id": "CVE-1900-0004", "published": "2026-12-04T10:00:00.000", "lastModified": "2026-12-04T10:00:00.000",
+    "vulnStatus": "Deferred",
+    "descriptions": [{ "lang": "en", "value": "DEMO: minor flaw in PHP, below the default threshold." }],
+    "affected": [{ "source": "vendor@example.com", "affectedData": [{
+      "vendor": "PHP Group", "product": "PHP",
+      "versions": [{ "version": "8.3.0", "lessThan": "8.3.99", "status": "affected" }] }] }],
+    "metrics": { "cvssMetricV31": [{ "source": "vendor@example.com", "type": "Secondary",
+      "cvssData": { "version": "3.1", "vectorString": "CVSS:3.1/AV:L/AC:H/PR:H/UI:N/S:U/C:L/I:N/A:N", "baseScore": 3.1 } }] }
+  } },
+  { "cve": {
+    "id": "CVE-1900-0005", "published": "2026-12-04T10:00:00.000", "lastModified": "2026-12-04T10:00:00.000",
+    "vulnStatus": "Deferred",
+    "descriptions": [{ "lang": "en", "value": "DEMO: flaw in a forum written in PHP. It must not match PHP itself." }],
+    "affected": [{ "source": "vendor@example.com", "affectedData": [{
+      "vendor": "Example", "product": "Example PHP Forum",
+      "versions": [{ "version": "1.0", "status": "affected" }] }] }],
+    "metrics": { "cvssMetricV31": [{ "source": "vendor@example.com", "type": "Secondary",
+      "cvssData": { "version": "3.1", "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "baseScore": 9.8 } }] }
+  } }
+]

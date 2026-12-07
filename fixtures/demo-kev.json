@@ -1,0 +1,24 @@
+{
+  "title": "SYNTHETIC demo data, not a real catalogue",
+  "count": 2,
+  "vulnerabilities": [
+    {
+      "cveID": "CVE-1900-0002",
+      "vendorProject": "F5",
+      "product": "NGINX",
+      "vulnerabilityName": "DEMO: nginx flaw below the threshold but exploited",
+      "dateAdded": "2026-12-01",
+      "shortDescription": "Synthetic example.",
+      "requiredAction": "Synthetic example.",
+      "dueDate": "2026-12-22",
+      "knownRansomwareCampaignUse": "Unknown"
+    },
+    {
+      "cveID": "CVE-1900-0099",
+      "vendorProject": "Example",
+      "product": "Unrelated Product",
+      "vulnerabilityName": "DEMO: unrelated product",
+      "dateAdded": "2026-12-01"
+    }
+  ]
+}
