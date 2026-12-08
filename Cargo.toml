@@ -6,7 +6,15 @@ rust-version = "1.89"
 description = "Shows which known flaws affect the PHP, Apache and nginx versions you run."
 repository = "https://github.com/Brutus1066/websentinel-kindware"
 license = "MIT OR Apache-2.0"
-publish = false
+readme = "README.md"
+homepage = "https://kindware.dev/apps/websentinel/"
+keywords = ["security", "cve", "php", "nginx", "apache"]
+categories = ["command-line-utilities"]
+# Only these go to crates.io.
+include = [
+    "/src", "/migrations", "/fixtures", "/tests", "/config",
+    "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE",
+]
 
 [dependencies]
 anyhow = "1.0.105"
