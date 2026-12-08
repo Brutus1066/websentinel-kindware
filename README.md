@@ -28,7 +28,7 @@ Or install it from [crates.io](https://crates.io/crates/websentinel) with [Rust]
 cargo install websentinel --locked
 ```
 
-## Start
+## Usage
 
 ```sh
 websentinel init      # create the settings file and database
@@ -36,7 +36,17 @@ websentinel sync      # download advisories; the first run takes about five minu
 websentinel check php=8.2.33 nginx=1.30.1
 ```
 
-`websentinel --demo check` shows made-up results without downloading anything.
+`websentinel --demo check` shows made-up results without downloading anything:
+
+```
+php 8.2.34
+  8.2 gets security fixes until 2026-12-31, 24 more days
+  UPDATE to 8.2.36, which fixes all 2
+  2 known flaws, 0 with confirmed exploitation
+
+  CVE-1900-0001    CRITICAL  9.8  DEMO: session data can lead to remote code execution
+                                  42% chance of exploitation in 30 days
+```
 
 ## Check your servers
 
