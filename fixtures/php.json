@@ -1,0 +1,20 @@
+[
+  {
+    "ghsa_id": "GHSA-demo-demo-0001", "cve_id": "CVE-1900-0001",
+    "summary": "DEMO: session data can lead to remote code execution",
+    "published_at": "2026-12-05T10:00:00Z",
+    "vulnerabilities": [
+      { "package": { "ecosystem": "php", "name": "ext-session" }, "vulnerable_version_range": "< 8.2.36", "patched_versions": "8.2.36" },
+      { "package": { "ecosystem": "php", "name": "ext-session" }, "vulnerable_version_range": ">= 8.3.0, < 8.3.37", "patched_versions": "8.3.37" }
+    ]
+  },
+  {
+    "ghsa_id": "GHSA-demo-demo-0004", "cve_id": "CVE-1900-0004",
+    "summary": "DEMO: minor flaw in the engine",
+    "published_at": "2026-12-04T10:00:00Z",
+    "vulnerabilities": [
+      { "package": { "ecosystem": "php", "name": "engine" }, "vulnerable_version_range": ">= 8.2.0, < 8.2.35", "patched_versions": "8.2.35" }
+    ]
+  },
+  { "ghsa_id": "GHSA-demo-demo-0005", "cve_id": null, "summary": "DEMO: no CVE assigned", "published_at": null, "vulnerabilities": [] }
+]

@@ -4,22 +4,23 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::clock::Clock;
-use crate::config::Config;
+use crate::clock::{Clock, days};
+use crate::config::{Config, project_feed};
 use crate::domain::Technology;
 use crate::http::{FetchError, Fetcher, Transport};
 use crate::products::{self, Query};
-use crate::sources::{kev, nvd};
+use crate::sources::{cve, epss, kev, lifecycle, nvd, vendor};
 use crate::storage::{Counts, Storage};
 use crate::text::clean;
 
 /// Windows overlap, in case NVD publishes a change late.
-const OVERLAP: TimeDelta = TimeDelta::hours(2);
-const REFRESH_AFTER: TimeDelta = TimeDelta::days(7);
-const REFRESH_LIMIT: u32 = 10;
+const OVERLAP: SignedDuration = SignedDuration::from_hours(2);
+/// Individual NVD lookups per sync, without and with a key.
+const REFRESH_LIMIT: [u32; 2] = [20, 200];
+const CVE_LIMIT: u32 = 500;
 const MAX_RESTARTS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,16 +65,14 @@ pub struct Sync<'a> {
 }
 
 impl Sync<'_> {
-    /// CISA goes first, so NVD can fill in the exploited advisories it finds.
+    /// CISA and the projects go first, so that NVD and cve.org can fill in
+    /// the advisories they find.
     pub fn run(&self, store: &mut Storage) -> Result<Vec<SourceReport>> {
-        let mut reports = Vec::new();
-        if self.config.sources.kev.enabled {
-            reports.push(self.source(store, "kev")?);
-        }
-        if self.config.sources.nvd.enabled {
-            reports.push(self.source(store, "nvd")?);
-        }
-        Ok(reports)
+        let feeds = self.config.feeds().into_iter();
+        feeds
+            .filter(|(_, enabled, _)| *enabled)
+            .map(|(name, _, _)| self.source(store, name))
+            .collect()
     }
 
     fn source(&self, store: &mut Storage, name: &'static str) -> Result<SourceReport> {
@@ -82,7 +81,7 @@ impl Sync<'_> {
         if let Some(at) = store.source(name)?.next_retry
             && at > now
         {
-            let minutes = (at - now).num_minutes() + 1;
+            let minutes = at.duration_since(now).as_mins() + 1;
             let why = format!("skipped, the source asked us to wait {minutes} more min");
             return Ok(SourceReport {
                 name,
@@ -93,7 +92,11 @@ impl Sync<'_> {
 
         let result = match name {
             "kev" => self.kev(store, &mut counts),
-            _ => self.nvd(store, &mut counts),
+            "nvd" => self.nvd(store, &mut counts),
+            "cve" => self.cve(store, &mut counts),
+            "epss" => self.epss(store),
+            "lifecycle" => self.lifecycle(store),
+            _ => self.project(store, name, &mut counts),
         };
         let now = self.clock.now();
         let outcome = match result {
@@ -143,6 +146,116 @@ impl Sync<'_> {
         Ok(())
     }
 
+    fn project(
+        &self,
+        store: &mut Storage,
+        name: &'static str,
+        counts: &mut Counts,
+    ) -> Result<(), Stop> {
+        let Some(technology) = Technology::ALL
+            .into_iter()
+            .find(|t| project_feed(*t) == name)
+        else {
+            return Err(anyhow::anyhow!("unknown source {name}").into());
+        };
+        (self.progress)(&format!("{name}: the project's own list"));
+        let url = match technology {
+            Technology::Php => vendor::PHP_URL,
+            Technology::ApacheHttpd => vendor::HTTPD_URL,
+            Technology::Nginx => vendor::NGINX_URL,
+        };
+        let cursor: ProjectCursor = store.cursor(name)?;
+        // A newer WebSentinel may understand more of the same page.
+        let version = env!("CARGO_PKG_VERSION");
+        let etag = cursor.etag.filter(|_| cursor.read_by == version);
+        let headers: Vec<_> = etag.iter().map(|e| ("If-None-Match", e.as_str())).collect();
+        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
+        let response = fetcher.get(url, &headers)?;
+        if response.status == 304 && etag.is_some() {
+            return Ok(());
+        }
+        let page = String::from_utf8_lossy(&response.body);
+        let mut found = match technology {
+            Technology::Php => vendor::php(&response.body),
+            Technology::ApacheHttpd => vendor::httpd(&page),
+            Technology::Nginx => vendor::nginx(&page),
+        }
+        .map_err(FetchError::Malformed)?;
+        // GitHub gives the newest 100. Past that, ask for the oldest as well.
+        if technology == Technology::Php && vendor::php_page_is_full(&response.body) {
+            let oldest = fetcher.get(&format!("{url}&direction=asc"), &[])?;
+            found.extend(vendor::php(&oldest.body).map_err(FetchError::Malformed)?);
+        }
+        let cursor = ProjectCursor {
+            etag: response.etag,
+            read_by: version.into(),
+        };
+        let now = self.clock.now();
+        counts.add(store.save(name, &found, &[technology], Some(&cursor), now)?);
+        Ok(())
+    }
+
+    fn cve(&self, store: &mut Storage, counts: &mut Counts) -> Result<(), Stop> {
+        let queue = store.cve_queue(self.clock.now(), CVE_LIMIT)?;
+        if queue.is_empty() {
+            return Ok(());
+        }
+        let total = queue.len();
+        let watched = self.config.watch.technologies();
+        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_millis(100));
+        let mut malformed = 0;
+        for (index, id) in queue.iter().enumerate() {
+            if index % 100 == 0 {
+                (self.progress)(&format!("cve.org: {total} records, {index} done"));
+            }
+            let Some(url) = cve::url(id) else { continue };
+            let response = fetcher.get(&url, &[]);
+            let now = self.clock.now();
+            match response {
+                // Reserved, but not public yet.
+                Err(FetchError::Malformed(m)) if m == "HTTP 404" => {}
+                Err(error) => return Err(error.into()),
+                Ok(response) => match cve::parse(&response.body) {
+                    Ok(record) if record.cve == *id => {
+                        let none = None::<&ProjectCursor>;
+                        counts.add(store.save("cve", &[record], &watched, none, now)?);
+                    }
+                    _ => malformed += 1,
+                },
+            }
+            store.mark_cve_checked(id, now)?;
+        }
+        if malformed > 0 {
+            let message = format!("{malformed} records could not be read");
+            return Err(FetchError::Malformed(message).into());
+        }
+        Ok(())
+    }
+
+    fn epss(&self, store: &mut Storage) -> Result<(), Stop> {
+        (self.progress)("EPSS exploitation estimates");
+        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
+        let ids: Vec<_> = store.advisories()?.into_iter().map(|a| a.id).collect();
+        for batch in ids.chunks(epss::BATCH) {
+            let response = fetcher.get(&epss::url(batch), &[])?;
+            let rows = epss::parse(&response.body).map_err(FetchError::Malformed)?;
+            store.save_likelihoods(&rows)?;
+        }
+        Ok(())
+    }
+
+    fn lifecycle(&self, store: &mut Storage) -> Result<(), Stop> {
+        (self.progress)("Supported releases");
+        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
+        for technology in self.config.watch.technologies() {
+            let response = fetcher.get(lifecycle::url(technology), &[])?;
+            let branches = lifecycle::parse(technology, &response.body)
+                .map_err(|e| FetchError::Malformed(format!("{}: {e}", technology.key())))?;
+            store.replace_branches(technology, &branches)?;
+        }
+        Ok(())
+    }
+
     fn nvd(&self, store: &mut Storage, counts: &mut Counts) -> Result<(), Stop> {
         // NVD's published limits: 5 requests per 30 s, or 50 with a key.
         let gap = match self.nvd_key {
@@ -171,7 +284,8 @@ impl Sync<'_> {
             }
         }
 
-        let queue = store.refresh_queue(target - REFRESH_AFTER, REFRESH_LIMIT)?;
+        let queue =
+            store.refresh_queue(target, REFRESH_LIMIT[usize::from(self.nvd_key.is_some())])?;
         if !queue.is_empty() {
             (self.progress)(&format!("NVD: {} individual lookups", queue.len()));
         }
@@ -180,10 +294,9 @@ impl Sync<'_> {
             malformed += page.malformed;
             page.candidates.retain(|c| c.cve == cve);
             let now = self.clock.now();
-            counts.add(store.save_nvd::<NvdCursor>(&page.candidates, &watched, None, now)?);
-            if page.candidates.is_empty() {
-                store.mark_checked(&cve, now)?;
-            }
+            let none = None::<&NvdCursor>;
+            counts.add(store.save("nvd", &page.candidates, &watched, none, now)?);
+            store.mark_checked(&cve, now)?;
         }
 
         if malformed > 0 {
@@ -203,6 +316,13 @@ struct KevCursor {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+struct ProjectCursor {
+    etag: Option<String>,
+    read_by: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct NvdCursor {
     queries: BTreeMap<String, Position>,
 }
@@ -210,15 +330,15 @@ struct NvdCursor {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Position {
     /// Everything modified up to here has been stored.
-    through: Option<DateTime<Utc>>,
+    through: Option<Timestamp>,
     /// A window that was started but not finished.
     pending: Option<Window>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Window {
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
     next: u32,
     total: Option<u32>,
     malformed: u32,
@@ -251,7 +371,7 @@ struct QueryRun<'a> {
     client: &'a NvdClient<'a>,
     watched: &'a [Technology],
     query: Query,
-    target: DateTime<Utc>,
+    target: Timestamp,
 }
 
 impl QueryRun<'_> {
@@ -280,7 +400,7 @@ impl QueryRun<'_> {
     fn finish(
         &self,
         mut window: Window,
-        through: Option<DateTime<Utc>>,
+        through: Option<Timestamp>,
         key: &str,
         store: &mut Storage,
         cursor: &mut NvdCursor,
@@ -323,24 +443,22 @@ impl QueryRun<'_> {
             };
             cursor.queries.insert(key.to_string(), position);
             let now = self.sync.clock.now();
-            counts.add(store.save_nvd(&page.candidates, self.watched, Some(&*cursor), now)?);
+            counts.add(store.save("nvd", &page.candidates, self.watched, Some(&*cursor), now)?);
             if done {
                 return Ok(window);
             }
         }
     }
 
-    fn next_window(&self, through: Option<DateTime<Utc>>) -> Window {
-        let backfill = TimeDelta::days(self.sync.config.watch.initial_backfill_days.into());
+    fn next_window(&self, through: Option<Timestamp>) -> Window {
+        let backfill = days(self.sync.config.watch.initial_backfill_days.into());
         let start = match through {
             Some(through) => through.min(self.target) - OVERLAP,
             None => self.target - backfill,
         };
         Window {
             start,
-            end: self
-                .target
-                .min(start + TimeDelta::days(nvd::MAX_WINDOW_DAYS)),
+            end: self.target.min(start + days(nvd::MAX_WINDOW_DAYS)),
             next: 0,
             total: None,
             malformed: 0,

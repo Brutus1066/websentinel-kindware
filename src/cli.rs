@@ -1,5 +1,6 @@
 //! Command line. Exit codes: 0 success, 1 failure, 2 invalid usage or
-//! configuration, 3 incomplete sync (what was received is kept).
+//! configuration, 3 incomplete or outdated data, 4 known flaws found or
+//! a version that no longer gets fixes.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
@@ -7,16 +8,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, TimeDelta, Utc};
 use clap::{Args, Parser, Subcommand};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
-use crate::clock::{SystemClock, stamp};
+use crate::check::{self, Checker};
+use crate::clock::{Clock, SystemClock, days, stamp};
 use crate::collect::{Outcome, Sync};
-use crate::config::{Config, ConfigError, DEFAULT_TOML};
+use crate::config::{Config, ConfigError, DEFAULT_TOML, Site};
 use crate::demo;
 use crate::domain::Technology;
-use crate::http::HttpsTransport;
+use crate::http::{HttpsTransport, Transport};
+use crate::lockfile;
 use crate::policy::{self, Verdict};
 use crate::report::{self, Entry, Format, Report};
 use crate::storage::{AdvisoryRow, Storage};
@@ -26,7 +29,7 @@ use crate::text::clean;
 #[command(
     name = "websentinel",
     version,
-    about = "Watches public security advisories for the software your websites run on.",
+    about = "Shows which known flaws affect the PHP, Apache and nginx versions you run.",
     after_help = "WebSentinel by LAZYFROG | kindware.dev"
 )]
 struct Cli {
@@ -46,6 +49,18 @@ enum Command {
     Init,
     /// Download new and changed advisories
     Sync,
+    /// Find out which known flaws affect the versions you run
+    Check(CheckArgs),
+    /// Check the libraries in composer.lock or package-lock.json
+    ///
+    /// Sends their names and versions to OSV.dev, a free public database.
+    Packages {
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// Machine-readable output, for one file
+        #[arg(long)]
+        json: bool,
+    },
     /// Look at stored advisories
     #[command(subcommand)]
     Advisory(AdvisoryCommand),
@@ -59,9 +74,38 @@ enum Command {
     Doctor,
 }
 
+#[derive(Args)]
+struct CheckArgs {
+    /// Such as php=8.4.28 nginx=1.30.8. Leave out to check the sites in your
+    /// configuration
+    #[arg(value_name = "PRODUCT=VERSION", value_parser = product_version)]
+    versions: Vec<(Technology, String)>,
+    /// For packages from Debian or Ubuntu, such as debian-13. Asks OSV.dev
+    /// about the package, without sending your version
+    #[arg(long, requires = "versions")]
+    distribution: Option<String>,
+    /// linux or windows, to leave out flaws of the other
+    #[arg(long, requires = "versions")]
+    os: Option<String>,
+    /// A module or extension you have turned off, such as ext-soap
+    #[arg(long, requires = "versions", value_name = "PART")]
+    unused: Vec<String>,
+    /// Also show flaws below your threshold
+    #[arg(long)]
+    all: bool,
+    /// Machine-readable output
+    #[arg(long)]
+    json: bool,
+}
+
+fn product_version(text: &str) -> Result<(Technology, String), String> {
+    let (product, version) = text.split_once('=').ok_or("write it like php=8.4.28")?;
+    Ok((technology(product)?, version.to_string()))
+}
+
 #[derive(Subcommand)]
 enum AdvisoryCommand {
-    /// List advisories that pass your policy, newest first
+    /// List advisories of the last year that pass your policy, newest first
     List(ListArgs),
     /// Show everything stored about one advisory
     Show {
@@ -83,7 +127,7 @@ enum ReportCommand {
         #[command(flatten)]
         output: OutputArgs,
     },
-    /// Every advisory that passes your policy
+    /// Every advisory of the last year that passes your policy
     Export {
         #[command(flatten)]
         output: OutputArgs,
@@ -123,7 +167,7 @@ struct ListArgs {
     /// Only advisories CISA confirms are being exploited
     #[arg(long)]
     kev: bool,
-    /// Also show advisories your policy hides, and withdrawn ones
+    /// Also show older advisories, withdrawn ones and those your policy hides
     #[arg(long)]
     all: bool,
     /// Machine-readable output
@@ -166,12 +210,17 @@ fn execute(cli: &Cli) -> Result<u8> {
     let paths = Paths::find(cli.data_dir.as_deref())?;
     let mut out = std::io::stdout().lock();
     match &cli.command {
-        Command::Init | Command::Sync | Command::Doctor if cli.demo => {
-            bail!("--demo only works with `advisory`, `report` and `sources`")
+        Command::Init | Command::Sync | Command::Doctor | Command::Packages { .. } if cli.demo => {
+            bail!("--demo only works with `check`, `advisory`, `report` and `sources`")
         }
         Command::Init => init(&paths, &mut out),
         Command::Sync => sync(&paths, &mut out),
         Command::Doctor => doctor(&paths, &mut out),
+        Command::Check(args) => {
+            let (config, store) = load(cli, &paths)?;
+            check_sites(args, &config, &store, cli.demo, &mut out)
+        }
+        Command::Packages { files, json } => packages(files, *json, &paths, &mut out),
         Command::Advisory(AdvisoryCommand::List(args)) => {
             let (config, store) = load(cli, &paths)?;
             list(args, config, &store, cli.demo, &mut out)
@@ -273,7 +322,7 @@ fn init(paths: &Paths, out: &mut impl Write) -> Result<u8> {
 
 fn sync(paths: &Paths, out: &mut impl Write) -> Result<u8> {
     let config = paths.config()?;
-    if !config.sources.nvd.enabled && !config.sources.kev.enabled {
+    if !config.feeds().iter().any(|(_, enabled, _)| *enabled) {
         bail!("every source is turned off in {}", paths.config.display());
     }
     if !paths.database.exists() {
@@ -295,11 +344,11 @@ fn sync(paths: &Paths, out: &mut impl Write) -> Result<u8> {
         let counts = report.counts;
         writeln!(
             out,
-            "{:<4} {} new, {} changed, {} unrelated ignored",
-            report.name, counts.new, counts.changed, counts.unrelated
+            "{:<10} {} new, {} changed",
+            report.name, counts.new, counts.changed
         )?;
         if let Outcome::Incomplete(why) = report.outcome {
-            writeln!(out, "     INCOMPLETE: {why}")?;
+            writeln!(out, "           INCOMPLETE: {why}")?;
             code = 3;
         }
     }
@@ -310,6 +359,141 @@ fn nvd_key(config: &Config) -> Option<String> {
     let key = std::env::var(&config.sources.nvd.api_key_env).ok()?;
     let key = key.trim();
     (!key.is_empty()).then(|| key.to_string())
+}
+
+fn now(demo: bool) -> Timestamp {
+    if demo {
+        demo::DemoClock.now()
+    } else {
+        SystemClock.now()
+    }
+}
+
+/// The projects' lists go back to 2009. `check` uses all of it, but a list
+/// of news should not. What CISA says is exploited is never too old.
+fn is_old(row: &AdvisoryRow, now: Timestamp) -> bool {
+    let limit = stamp(now - days(365));
+    match &row.published {
+        _ if row.kev_added.is_some() => false,
+        Some(published) => *published < limit,
+        // Without a date, the year in the id has to do.
+        None => row.id.get(4..8) < limit.get(..4),
+    }
+}
+
+fn check_sites(
+    args: &CheckArgs,
+    config: &Config,
+    store: &Storage,
+    demo: bool,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let sites = if !args.versions.is_empty() {
+        let mut site = Site {
+            os: args.os.clone(),
+            distribution: args.distribution.clone(),
+            unused: args.unused.clone(),
+            ..Site::default()
+        };
+        for (product, version) in &args.versions {
+            if !config.watch.technologies().contains(product) {
+                bail!("{} is not in watch.technologies", product.key());
+            }
+            if site.set(*product, version.clone()).is_some() {
+                bail!("{} is given twice", product.key());
+            }
+        }
+        vec![site]
+    } else if demo {
+        vec![demo::site()]
+    } else {
+        config.sites.clone()
+    };
+    if sites.is_empty() {
+        bail!(
+            "nothing to check; try `websentinel check php=8.4.28`, or add your sites to the configuration"
+        );
+    }
+
+    let https = HttpsTransport::default();
+    let (transport, clock): (&dyn Transport, &dyn Clock) = if demo {
+        (&demo::DemoTransport, &demo::DemoClock)
+    } else {
+        (&https, &SystemClock)
+    };
+    let checker = Checker::new(config, store, transport, clock)?;
+    let mut results = Vec::new();
+    for site in &sites {
+        let checked = checker.site(site).with_context(|| match &*site.name {
+            "" => "cannot check this".to_string(),
+            name => format!("cannot check {}", clean(name, 80)),
+        })?;
+        results.push((site, checked));
+    }
+
+    let sources = source_states(config, store, clock.now())?;
+    if args.json {
+        let document = json!({
+            "schema_version": 1,
+            "synthetic": demo,
+            "generated_at": stamp(clock.now()),
+            "sources": sources.iter().map(SourceState::json).collect::<Vec<_>>(),
+            "sites": results.iter().map(|(s, r)| check::to_json(s, r)).collect::<Vec<_>>(),
+        });
+        writeln!(out, "{document:#}")?;
+    } else {
+        if demo {
+            writeln!(out, "DEMO: every flaw below is made up.\n")?;
+        }
+        for (site, checked) in &results {
+            check::print(site, checked, args.all, out)?;
+        }
+        freshness(&sources, out)?;
+    }
+    let mut checked = results.iter().flat_map(|(_, checked)| checked);
+    if checked.any(|c| !c.supported || c.affected.iter().any(|f| f.included)) {
+        Ok(4)
+    } else if sources.iter().any(SourceState::is_bad) {
+        Ok(3)
+    } else {
+        Ok(0)
+    }
+}
+
+fn packages(files: &[PathBuf], json: bool, paths: &Paths, out: &mut impl Write) -> Result<u8> {
+    if json && files.len() > 1 {
+        bail!("--json works with one file at a time");
+    }
+    // Works without `init`; the database only adds what CISA says.
+    let store = Storage::open(&paths.database).ok();
+    let https = HttpsTransport::default();
+    let mut found = false;
+    for file in files {
+        let contents = lockfile::read(file)?;
+        if files.len() > 1 {
+            writeln!(out, "== {} ==\n", file.display())?;
+        }
+        found |= lockfile::check(&contents, &https, &SystemClock, store.as_ref(), json, out)?;
+    }
+    Ok(if found { 4 } else { 0 })
+}
+
+/// One line when all is well, otherwise a line for each problem.
+fn freshness(sources: &[SourceState], out: &mut impl Write) -> Result<()> {
+    for source in sources.iter().filter(|s| s.is_bad()) {
+        writeln!(out, "{}", source.line())?;
+    }
+    if !sources.iter().any(SourceState::is_bad) {
+        let on = sources.iter().filter(|s| s.health != "off");
+        if let Some(oldest) = on.min_by_key(|s| s.last_success) {
+            writeln!(
+                out,
+                "All sources are up to date. Last sync: {}.",
+                oldest.age
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn list(
@@ -326,7 +510,8 @@ fn list(
         Some(technology) => vec![technology],
         None => config.watch.technologies(),
     };
-    let mut hidden = 0;
+    let now = now(demo);
+    let (mut hidden, mut older) = (0, 0);
     let mut shown: Vec<(AdvisoryRow, Verdict)> = Vec::new();
     for row in store.advisories()? {
         let exploited = row.kev_added.is_some();
@@ -337,14 +522,15 @@ fn list(
             continue;
         }
         let verdict = policy::evaluate(&row.scores, exploited, row.rejected, &config.policy);
-        if verdict.included || args.all {
+        if is_old(&row, now) && !args.all {
+            older += 1;
+        } else if verdict.included || args.all {
             shown.push((row, verdict));
         } else {
             hidden += 1;
         }
     }
 
-    let now = Utc::now();
     let sources = source_states(&config, store, now)?;
     if args.json {
         let advisories: Vec<_> = shown.iter().map(advisory_json).collect();
@@ -354,6 +540,7 @@ fn list(
             "generated_at": stamp(now),
             "sources": sources.iter().map(SourceState::json).collect::<Vec<_>>(),
             "hidden_by_policy": hidden,
+            "hidden_by_age": older,
             "advisories": advisories,
         });
         writeln!(out, "{}", serde_json::to_string_pretty(&document)?)?;
@@ -391,12 +578,10 @@ fn list(
     }
     writeln!(
         out,
-        "\n{} shown, {hidden} hidden by your policy",
+        "\n{} shown, {hidden} hidden by your policy, {older} older than a year",
         shown.len()
     )?;
-    for source in &sources {
-        writeln!(out, "{}", source.line())?;
-    }
+    freshness(&sources, out)?;
     Ok(0)
 }
 
@@ -462,6 +647,13 @@ fn show(
         row.published.as_deref().unwrap_or("unknown")
     )?;
     writeln!(out, "First seen  {}", details.first_seen)?;
+    if let Some(chance) = row.likelihood {
+        let percent = chance * 100.0;
+        writeln!(
+            out,
+            "EPSS        {percent:.1}% chance of exploitation in 30 days"
+        )?;
+    }
     if let Some(status) = &details.upstream_status {
         writeln!(out, "NVD status  {status}")?;
     }
@@ -486,8 +678,19 @@ fn show(
     }
     if !row.scores.is_empty() {
         writeln!(out, "\nScores:")?;
+        // NVD and cve.org both pass on the issuer's score.
+        let mut lines: Vec<(String, Vec<&str>)> = Vec::new();
         for s in &row.scores {
-            writeln!(out, "  {:.1}  CVSS {}  by {}", s.score, s.scheme, s.issuer)?;
+            let text = format!("{:.1}  CVSS {}", s.score, s.scheme);
+            let issuer = policy::issuer_name(s);
+            match lines.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, issuers)) if issuers.contains(&issuer) => {}
+                Some((_, issuers)) => issuers.push(issuer),
+                None => lines.push((text, vec![issuer])),
+            }
+        }
+        for (text, issuers) in lines {
+            writeln!(out, "  {text}  by {}", issuers.join(", "))?;
         }
     }
     if !details.references.is_empty() {
@@ -500,9 +703,8 @@ fn show(
     for (kind, at) in &details.history {
         writeln!(out, "  {at}  {}", kind.replace('_', " "))?;
     }
-    for source in source_states(config, store, Utc::now())? {
-        writeln!(out, "{}", source.line())?;
-    }
+    writeln!(out)?;
+    freshness(&source_states(config, store, now(demo))?, out)?;
     Ok(0)
 }
 
@@ -533,25 +735,31 @@ fn write_report(
     demo: bool,
     out: &mut impl Write,
 ) -> Result<u8> {
-    let now = Utc::now();
+    let now = now(demo);
     let (title, since, output) = match command {
         ReportCommand::Daily { hours, output } => (
             format!("WebSentinel: changes in the last {hours} hours"),
-            Some(now - TimeDelta::hours((*hours).into())),
+            Some(now - SignedDuration::from_hours((*hours).into())),
             output,
         ),
         ReportCommand::Export { output } => {
             ("WebSentinel: current advisories".into(), None, output)
         }
     };
-    let changed = since.map(|t| store.changed_since(t)).transpose()?;
+    let changed = since
+        .map(|t| store.changed_since(t, config.watch.initial_backfill_days))
+        .transpose()?;
     let watched = config.watch.technologies();
     let mut entries = Vec::new();
     for row in store.advisories()? {
         let matches = watched
             .iter()
             .any(|t| row.technologies.iter().any(|key| key == t.key()));
-        if !matches || changed.as_ref().is_some_and(|ids| !ids.contains(&row.id)) {
+        let wanted = match &changed {
+            Some(ids) => ids.contains(&row.id),
+            None => !is_old(&row, now),
+        };
+        if !matches || !wanted {
             continue;
         }
         let verdict = policy::evaluate(
@@ -645,6 +853,7 @@ fn advisory_json((row, verdict): &(AdvisoryRow, Verdict)) -> serde_json::Value {
         "withdrawn": row.rejected,
         "included": verdict.included,
         "reasons": verdict.reasons,
+        "epss": row.likelihood,
         "published": row.published,
         "updated": row.updated,
     })
@@ -653,12 +862,16 @@ fn advisory_json((row, verdict): &(AdvisoryRow, Verdict)) -> serde_json::Value {
 struct SourceState {
     name: String,
     health: String,
-    last_success: Option<DateTime<Utc>>,
+    last_success: Option<Timestamp>,
     age: String,
     error: Option<String>,
 }
 
 impl SourceState {
+    fn is_bad(&self) -> bool {
+        self.health != "ok" && self.health != "off"
+    }
+
     fn line(&self) -> String {
         let mark = match self.health.as_str() {
             "ok" | "off" => "",
@@ -684,13 +897,9 @@ impl SourceState {
     }
 }
 
-fn source_states(config: &Config, store: &Storage, now: DateTime<Utc>) -> Result<Vec<SourceState>> {
-    let (nvd, kev) = (&config.sources.nvd, &config.sources.kev);
+fn source_states(config: &Config, store: &Storage, now: Timestamp) -> Result<Vec<SourceState>> {
     let mut states = Vec::new();
-    for (name, enabled, stale_after) in [
-        ("nvd", nvd.enabled, nvd.stale_after_hours),
-        ("kev", kev.enabled, kev.stale_after_hours),
-    ] {
+    for (name, enabled, stale_after) in config.feeds() {
         let row = store.source(name)?;
         let health = if enabled {
             row.health_at(now, stale_after)
@@ -708,8 +917,8 @@ fn source_states(config: &Config, store: &Storage, now: DateTime<Utc>) -> Result
     Ok(states)
 }
 
-fn age(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
-    let minutes = (now - then).num_minutes().max(0);
+fn age(now: Timestamp, then: Timestamp) -> String {
+    let minutes = now.duration_since(then).as_mins().max(0);
     match minutes {
         0..=1 => "just now".into(),
         2..=119 => format!("{minutes} minutes ago"),
@@ -725,7 +934,7 @@ fn status(
     demo: bool,
     out: &mut impl Write,
 ) -> Result<u8> {
-    let now = Utc::now();
+    let now = now(demo);
     let sources = source_states(config, store, now)?;
     if json {
         let document = json!({
@@ -764,11 +973,11 @@ fn doctor(paths: &Paths, out: &mut impl Write) -> Result<u8> {
         None => "not set (optional, makes syncing faster)",
     };
     writeln!(out, "NVD API key    {key}")?;
-    let states = source_states(&config, &store, Utc::now())?;
+    let states = source_states(&config, &store, now(false))?;
     for source in &states {
         writeln!(out, "{}", source.line())?;
     }
-    if states.iter().any(|s| s.health != "ok" && s.health != "off") {
+    if states.iter().any(SourceState::is_bad) {
         writeln!(
             out,
             "\nRun `websentinel sync` to update the sources marked WARNING."

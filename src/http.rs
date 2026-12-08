@@ -5,11 +5,22 @@ use std::cell::Cell;
 use std::io::Read;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::clock::Clock;
 
-const ALLOWED: [&str; 2] = ["https://services.nvd.nist.gov/", "https://www.cisa.gov/"];
+const ALLOWED: [&str; 10] = [
+    "https://services.nvd.nist.gov/",
+    "https://www.cisa.gov/",
+    "https://cveawg.mitre.org/",
+    "https://api.github.com/repos/php/php-src/security-advisories",
+    "https://httpd.apache.org/",
+    "https://nginx.org/",
+    "https://www.php.net/",
+    "https://endoflife.date/",
+    "https://api.first.org/",
+    "https://api.osv.dev/",
+];
 const MAX_BODY: u64 = 48 * 1024 * 1024;
 const ATTEMPTS: u32 = 4;
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -49,7 +60,13 @@ pub struct Response {
 }
 
 pub trait Transport {
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response, FetchError>;
+    /// A GET request, or a POST of JSON when there is a body.
+    fn send(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<Response, FetchError>;
 }
 
 pub struct HttpsTransport {
@@ -73,17 +90,30 @@ impl Default for HttpsTransport {
 }
 
 impl Transport for HttpsTransport {
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response, FetchError> {
+    fn send(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<Response, FetchError> {
         if !ALLOWED.iter().any(|prefix| url.starts_with(prefix)) {
             return Err(FetchError::Blocked);
         }
-        let mut request = self.agent.get(url);
-        for (name, value) in headers {
-            request = request.header(*name, *value);
+        let response = match body {
+            Some(body) => self
+                .agent
+                .post(url)
+                .header("Content-Type", "application/json")
+                .send(body),
+            None => {
+                let mut request = self.agent.get(url);
+                for (name, value) in headers {
+                    request = request.header(*name, *value);
+                }
+                request.call()
+            }
         }
-        let response = request
-            .call()
-            .map_err(|e| FetchError::Unavailable(e.to_string()))?;
+        .map_err(|e| FetchError::Unavailable(e.to_string()))?;
         let header = |name: &str| {
             let value = response.headers().get(name)?.to_str().ok()?;
             Some(value.to_string())
@@ -92,10 +122,27 @@ impl Transport for HttpsTransport {
         let etag = header("etag").filter(|tag| tag.len() <= 256);
         let retry_after = header("retry-after")
             .and_then(|v| v.trim().parse().ok())
-            .map(Duration::from_secs);
+            .map(Duration::from_secs)
+            .or_else(|| {
+                // GitHub gives the time instead, as seconds since 1970.
+                let reset: i64 = header("x-ratelimit-reset")?.parse().ok()?;
+                let wait = reset.checked_sub(Timestamp::now().as_second())?;
+                let is_used_up = header("x-ratelimit-remaining").as_deref() == Some("0");
+                let wait = u64::try_from(wait).ok().filter(|_| is_used_up)?;
+                Some(Duration::from_secs(wait + 1))
+            });
 
         // The reader yields decompressed bytes, so this also stops zip bombs.
         let mut body = Vec::new();
+        if status == 304 {
+            // Some servers label the missing body as compressed.
+            return Ok(Response {
+                status,
+                etag,
+                retry_after,
+                body,
+            });
+        }
         response
             .into_body()
             .into_reader()
@@ -119,7 +166,7 @@ pub struct Fetcher<'a> {
     transport: &'a dyn Transport,
     clock: &'a dyn Clock,
     gap: Duration,
-    last: Cell<Option<DateTime<Utc>>>,
+    last: Cell<Option<Timestamp>>,
 }
 
 impl<'a> Fetcher<'a> {
@@ -134,10 +181,23 @@ impl<'a> Fetcher<'a> {
 
     /// Returns only 200 and 304 responses.
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response, FetchError> {
+        self.send(url, headers, None)
+    }
+
+    pub fn post(&self, url: &str, body: &str) -> Result<Response, FetchError> {
+        self.send(url, &[], Some(body))
+    }
+
+    fn send(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<Response, FetchError> {
         let mut attempt = 1;
         loop {
             self.pace();
-            let result = self.transport.get(url, headers).and_then(check);
+            let result = self.transport.send(url, headers, body).and_then(check);
             self.last.set(Some(self.clock.now()));
 
             let backoff = Duration::from_secs(5 << attempt);
@@ -157,7 +217,7 @@ impl<'a> Fetcher<'a> {
 
     fn pace(&self) {
         if let Some(last) = self.last.get() {
-            let elapsed = (self.clock.now() - last).to_std().unwrap_or_default();
+            let elapsed = self.clock.now().duration_since(last).unsigned_abs();
             if let Some(rest) = self.gap.checked_sub(elapsed) {
                 self.clock.sleep(rest);
             }
@@ -191,7 +251,10 @@ mod tests {
             "https://www.cisa.gov.example.com/",
             "https://127.0.0.1/",
         ] {
-            assert_eq!(transport.get(url, &[]).unwrap_err(), FetchError::Blocked);
+            assert_eq!(
+                transport.send(url, &[], None).unwrap_err(),
+                FetchError::Blocked
+            );
         }
     }
 }

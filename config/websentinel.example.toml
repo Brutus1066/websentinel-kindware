@@ -26,3 +26,41 @@ api_key_env = "WEBSENTINEL_NVD_KEY"
 [sources.kev]
 enabled = true
 stale_after_hours = 24
+
+# The security pages of PHP, Apache and nginx themselves.
+[sources.projects]
+enabled = true
+stale_after_hours = 24
+
+# Full records from cve.org.
+[sources.cve]
+enabled = true
+stale_after_hours = 24
+
+# How likely exploitation is in the next 30 days, estimated by FIRST.
+[sources.epss]
+enabled = true
+stale_after_hours = 24
+
+# Which releases still get security fixes.
+[sources.lifecycle]
+enabled = true
+stale_after_hours = 24
+
+# What your sites run, for `websentinel check`. Stays on this computer.
+# Remove the # signs and change the values. Add one block per site.
+#
+# [[sites]]
+# name = "shop"
+# php = "8.4.28"
+# nginx = "1.30.8"
+# os = "linux"
+# unused = ["ext-soap"]
+#
+# For Debian or Ubuntu packages, name the release and give the full package
+# version, as printed by: dpkg-query -W nginx
+#
+# [[sites]]
+# name = "blog"
+# distribution = "debian-13"
+# nginx = "1.26.3-3+deb13u1"

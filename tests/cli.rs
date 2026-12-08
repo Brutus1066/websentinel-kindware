@@ -81,7 +81,10 @@ fn demo_follows_the_policy_and_saves_nothing() {
         assert!(list.contains(shown), "{list}");
     }
     assert!(!list.contains("CVE-1900-0004"), "below the threshold");
-    assert!(list.contains("3 shown, 1 hidden"), "{list}");
+    assert!(
+        list.contains("3 shown, 1 hidden by your policy, 2 older"),
+        "{list}"
+    );
 
     let output = run(
         dir.path(),
@@ -90,7 +93,7 @@ fn demo_follows_the_policy_and_saves_nothing() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["synthetic"], true);
-    assert_eq!(json["advisories"].as_array().unwrap().len(), 4);
+    assert_eq!(json["advisories"].as_array().unwrap().len(), 6);
     assert_eq!(json["advisories"][0]["score"], serde_json::Value::Null);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
@@ -103,10 +106,7 @@ fn show_and_reports_work_and_never_overwrite() {
         &["--demo", "advisory", "show", "cve-1900-0002"],
     ));
     assert!(show.contains("EXPLOITED"), "{show}");
-    assert!(
-        show.contains("nginx from 1.0.0 before 1.99.0 (NVD)"),
-        "{show}"
-    );
+    assert!(show.contains("nginx fixed in 1.30.7 and 1.31.9"), "{show}");
     let missing = run(dir.path(), &["--demo", "advisory", "show", "CVE-1900-7777"]);
     assert_eq!(missing.status.code(), Some(1));
 
@@ -130,5 +130,58 @@ fn show_and_reports_work_and_never_overwrite() {
     assert!(
         first.contains("CVE-1900-0002"),
         "exploited comes first: {first}"
+    );
+}
+
+#[test]
+fn check_exits_with_4_when_something_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(dir.path(), &["--demo", "check"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(4), "{text}");
+    assert!(
+        text.contains("UPDATE to 8.2.36, which fixes all 2"),
+        "{text}"
+    );
+    assert!(text.contains("24 more days"), "{text}");
+    assert!(text.contains("ext-session (1)"), "{text}");
+
+    let clean = run(dir.path(), &["--demo", "check", "php=8.3.37"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", stdout(&clean));
+    assert!(stdout(&clean).contains("No known flaw affects it"));
+
+    let args = [
+        "--demo",
+        "check",
+        "php=8.2.34",
+        "--unused",
+        "ext-session",
+        "--json",
+    ];
+    let output = run(dir.path(), &args);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let affected = &json["sites"][0]["results"][0]["affected"];
+    assert_eq!(affected.as_array().unwrap().len(), 1);
+    assert_eq!(affected[0]["id"], "CVE-1900-0004");
+
+    let wrong = run(dir.path(), &["--demo", "check", "php=8"]);
+    assert!(
+        stderr(&wrong).contains("full version"),
+        "{}",
+        stderr(&wrong)
+    );
+}
+
+#[test]
+fn site_mistakes_are_found_when_reading_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "schema_version = 1\n[[sites]]\nname = \"shop\"\nphp = \"8.4.11-1\"\n";
+    std::fs::write(dir.path().join("websentinel.toml"), text).unwrap();
+    let output = run(dir.path(), &["init"]);
+    assert_eq!(output.status.code(), Some(2));
+    let error = stderr(&output);
+    assert!(
+        error.contains("site \"shop\"") && error.contains("distribution"),
+        "{error}"
     );
 }

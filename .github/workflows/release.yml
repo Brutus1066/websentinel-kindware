@@ -1,0 +1,77 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # No runtime to install on Windows, and any Linux distribution will do.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag must match Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Pack
+        run: |
+          folder="websentinel-$GITHUB_REF_NAME-${{ matrix.name }}"
+          mkdir "$folder"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$folder/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/${{ matrix.target }}/release/websentinel.exe" "$folder/"
+            "./$folder/websentinel.exe" --version
+            7z a "$folder.zip" "$folder"
+          else
+            cp "target/${{ matrix.target }}/release/websentinel" "$folder/"
+            "./$folder/websentinel" --version
+            tar czf "$folder.tar.gz" "$folder"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            websentinel-v*.zip
+            websentinel-v*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - run: sha256sum websentinel-v* | tee SHA256SUMS.txt
+        working-directory: files
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: files/SHA256SUMS.txt
+      # A draft, so that the files can be tried before anyone gets them.
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "WebSentinel ${GITHUB_REF_NAME#v}" --notes "See CHANGELOG.md" files/websentinel-v*.zip files/websentinel-v*.tar.gz files/SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}

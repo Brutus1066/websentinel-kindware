@@ -5,10 +5,20 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::check;
 use crate::domain::Technology;
 
 /// Written by `websentinel init`. A test keeps it equal to the defaults.
 pub const DEFAULT_TOML: &str = include_str!("../config/websentinel.example.toml");
+
+/// The source holding a project's own list of flaws.
+pub fn project_feed(technology: Technology) -> &'static str {
+    match technology {
+        Technology::Php => "php-src",
+        Technology::ApacheHttpd => "httpd",
+        Technology::Nginx => "nginx.org",
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -31,6 +41,8 @@ pub struct Config {
     pub watch: Watch,
     #[serde(default)]
     pub sources: Sources,
+    #[serde(default)]
+    pub sites: Vec<Site>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -52,7 +64,12 @@ pub struct Watch {
 #[serde(deny_unknown_fields, default)]
 pub struct Sources {
     pub nvd: Nvd,
-    pub kev: Kev,
+    pub kev: Feed,
+    /// The lists PHP, Apache and nginx publish themselves.
+    pub projects: Feed,
+    pub cve: Feed,
+    pub epss: Feed,
+    pub lifecycle: Feed,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -66,9 +83,44 @@ pub struct Nvd {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct Kev {
+pub struct Feed {
     pub enabled: bool,
     pub stale_after_hours: u32,
+}
+
+/// What one of your sites runs. Used by `websentinel check` only.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields, default, rename_all = "kebab-case")]
+pub struct Site {
+    pub name: String,
+    pub php: Option<String>,
+    pub apache_httpd: Option<String>,
+    pub nginx: Option<String>,
+    pub os: Option<String>,
+    pub distribution: Option<String>,
+    pub unused: Vec<String>,
+}
+
+impl Site {
+    pub fn versions(&self) -> Vec<(Technology, &str)> {
+        [
+            (Technology::Php, &self.php),
+            (Technology::ApacheHttpd, &self.apache_httpd),
+            (Technology::Nginx, &self.nginx),
+        ]
+        .into_iter()
+        .filter_map(|(product, version)| Some((product, version.as_deref()?)))
+        .collect()
+    }
+
+    pub fn set(&mut self, product: Technology, version: String) -> Option<String> {
+        let slot = match product {
+            Technology::Php => &mut self.php,
+            Technology::ApacheHttpd => &mut self.apache_httpd,
+            Technology::Nginx => &mut self.nginx,
+        };
+        slot.replace(version)
+    }
 }
 
 impl Default for Config {
@@ -78,6 +130,7 @@ impl Default for Config {
             policy: Policy::default(),
             watch: Watch::default(),
             sources: Sources::default(),
+            sites: Vec::new(),
         }
     }
 }
@@ -114,7 +167,7 @@ impl Default for Nvd {
     }
 }
 
-impl Default for Kev {
+impl Default for Feed {
     fn default() -> Self {
         Self {
             enabled: true,
@@ -138,6 +191,22 @@ impl Watch {
 }
 
 impl Config {
+    /// Every source in the order it is synced: name, whether it is on, and
+    /// the hours until it counts as stale.
+    pub fn feeds(&self) -> Vec<(&'static str, bool, u32)> {
+        let s = &self.sources;
+        let feed = |name, feed: &Feed| (name, feed.enabled, feed.stale_after_hours);
+        let mut all = vec![feed("kev", &s.kev)];
+        for technology in self.watch.technologies() {
+            all.push(feed(project_feed(technology), &s.projects));
+        }
+        all.push(("nvd", s.nvd.enabled, s.nvd.stale_after_hours));
+        all.push(feed("cve", &s.cve));
+        all.push(feed("epss", &s.epss));
+        all.push(feed("lifecycle", &s.lifecycle));
+        all
+    }
+
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let shown = path.display().to_string();
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -196,11 +265,35 @@ impl Config {
         for (name, hours) in [
             ("nvd", self.sources.nvd.stale_after_hours),
             ("kev", self.sources.kev.stale_after_hours),
+            ("projects", self.sources.projects.stale_after_hours),
+            ("cve", self.sources.cve.stale_after_hours),
+            ("epss", self.sources.epss.stale_after_hours),
+            ("lifecycle", self.sources.lifecycle.stale_after_hours),
         ] {
             if !(1..=720).contains(&hours) {
                 problems.push(format!(
                     "sources.{name}.stale_after_hours must be between 1 and 720"
                 ));
+            }
+        }
+        for (index, site) in self.sites.iter().enumerate() {
+            let name = match site.name.as_str() {
+                "" => format!("sites, number {}", index + 1),
+                name => format!("site {name:?}"),
+            };
+            if site.name.trim().is_empty() {
+                problems.push(format!("{name}: needs a name"));
+            }
+            if let Err(problem) = check::plan(site) {
+                problems.push(format!("{name}: {problem}"));
+            }
+            for (product, _) in site.versions() {
+                if !self.watch.technologies().contains(&product) {
+                    problems.push(format!(
+                        "{name}: add {:?} to watch.technologies to check it",
+                        product.key()
+                    ));
+                }
             }
         }
         let name = &self.sources.nvd.api_key_env;

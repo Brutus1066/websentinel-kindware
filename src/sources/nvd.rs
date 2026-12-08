@@ -3,11 +3,13 @@
 //! Since April 2026 NVD analyses only some CVEs itself, so most records have
 //! no `configurations`. The issuer's own `affected` data is read as well.
 
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::domain::{Affected, Basis, Candidate, Reference, Score};
+use super::{RawReference, RawText, english, references, vendor_statements};
+use crate::clock::stamp;
+use crate::domain::{Affected, Basis, Candidate, Score};
 use crate::products::{self, Query};
 use crate::text::{clean, clean_value, is_cve_id};
 
@@ -16,16 +18,15 @@ pub const PAGE_SIZE: u32 = 1000;
 /// NVD allows at most 120 days between the two dates.
 pub const MAX_WINDOW_DAYS: i64 = 119;
 
-pub fn window_url(query: Query, start: DateTime<Utc>, end: DateTime<Utc>, index: u32) -> String {
-    let time = |t: DateTime<Utc>| encode(&t.to_rfc3339_opts(SecondsFormat::Millis, true));
+pub fn window_url(query: Query, start: Timestamp, end: Timestamp, index: u32) -> String {
     let filter = match query {
         Query::Phrase(phrase) => format!("keywordSearch={}&keywordExactMatch", encode(phrase)),
         Query::Cpe(cpe) => format!("virtualMatchString={}", encode(cpe)),
     };
     format!(
         "{BASE}?{filter}&lastModStartDate={}&lastModEndDate={}&resultsPerPage={PAGE_SIZE}&startIndex={index}",
-        time(start),
-        time(end)
+        encode(&stamp(start)),
+        encode(&stamp(end))
     )
 }
 
@@ -86,12 +87,6 @@ struct RawCve {
 }
 
 #[derive(Deserialize)]
-struct RawText {
-    lang: String,
-    value: String,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawAffected {
     source: String,
@@ -112,13 +107,6 @@ struct RawCvss {
     version: String,
     vector_string: String,
     base_score: f64,
-}
-
-#[derive(Deserialize)]
-struct RawReference {
-    url: String,
-    #[serde(default)]
-    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -163,19 +151,21 @@ fn candidate(item: Value) -> Option<Candidate> {
     if !is_cve_id(&cve.id) {
         return None;
     }
-    let description = cve
-        .descriptions
-        .iter()
-        .find(|d| d.lang == "en")
-        .or(cve.descriptions.first())
-        .map_or("", |d| d.value.as_str());
-    let mut affected = vendor_ranges(&cve.affected);
+    let description = english(&cve.descriptions);
+    let mut affected = Vec::new();
+    for statement in &cve.affected {
+        affected.extend(vendor_statements(
+            &statement.source,
+            &statement.affected_data,
+        ));
+    }
     affected.extend(cpe_ranges(&cve.configurations)?);
     Some(Candidate {
         title: clean(description, 160),
+        has_real_title: false,
         summary: clean(description, 4000),
-        rejected: cve.vuln_status.eq_ignore_ascii_case("rejected"),
-        upstream_status: clean(&cve.vuln_status, 64),
+        rejected: Some(cve.vuln_status.eq_ignore_ascii_case("rejected")),
+        upstream_status: Some(clean(&cve.vuln_status, 64)),
         published: Some(time(&cve.published)?),
         updated: Some(time(&cve.last_modified)?),
         scores: scores(&cve.metrics)?,
@@ -186,10 +176,8 @@ fn candidate(item: Value) -> Option<Candidate> {
 }
 
 /// NVD writes UTC times without saying so.
-fn time(text: &str) -> Option<DateTime<Utc>> {
-    let text = text.trim_end_matches('Z');
-    let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
-    Some(naive.and_utc())
+fn time(text: &str) -> Option<Timestamp> {
+    format!("{}Z", text.trim_end_matches('Z')).parse().ok()
 }
 
 fn scores(metrics: &Map<String, Value>) -> Option<Vec<Score>> {
@@ -212,38 +200,6 @@ fn scores(metrics: &Map<String, Value>) -> Option<Vec<Score>> {
         }
     }
     Some(found)
-}
-
-fn vendor_ranges(statements: &[RawAffected]) -> Vec<Affected> {
-    let mut found = Vec::new();
-    for statement in statements {
-        for data in &statement.affected_data {
-            let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("");
-            let Some(product) = products::from_vendor(text("vendor"), text("product")) else {
-                continue;
-            };
-            let versions = data.get("versions").and_then(Value::as_array);
-            let any_affected =
-                versions.is_some_and(|all| all.iter().any(|v| v["status"] == "affected"));
-            if !any_affected && text("defaultStatus") != "affected" {
-                continue;
-            }
-            let pick = |keys: &[&str]| -> Map<String, Value> {
-                keys.iter()
-                    .filter_map(|k| Some((k.to_string(), clean_value(data.get(*k)?))))
-                    .collect()
-            };
-            let conditions = pick(&["modules", "platforms", "packageName"]);
-            found.push(Affected {
-                product,
-                basis: Basis::Vendor,
-                issuer: clean(&statement.source, 100),
-                range: Value::Object(pick(&["defaultStatus", "versions"])),
-                conditions: (!conditions.is_empty()).then_some(Value::Object(conditions)),
-            });
-        }
-    }
-    found
 }
 
 fn cpe_ranges(configurations: &[Value]) -> Option<Vec<Affected>> {
@@ -281,54 +237,4 @@ fn cpe_ranges(configurations: &[Value]) -> Option<Vec<Affected>> {
         }
     }
     Some(found)
-}
-
-const VENDOR_SITES: [&str; 9] = [
-    "https://www.php.net/",
-    "https://bugs.php.net/",
-    "https://github.com/php/php-src/",
-    "https://httpd.apache.org/",
-    "https://lists.apache.org/",
-    "https://nginx.org/",
-    "https://mailman.nginx.org/",
-    "https://github.com/nginx/nginx/",
-    "https://my.f5.com/",
-];
-
-/// Keeps links that help someone fix the problem. Exploit links are dropped.
-fn references(raw: &[RawReference]) -> Vec<Reference> {
-    raw.iter()
-        .filter(|r| is_plain_https(&r.url))
-        .filter_map(|r| {
-            let tagged = |tag: &str| r.tags.iter().any(|t| t == tag);
-            let from_vendor = VENDOR_SITES.iter().any(|site| r.url.starts_with(site));
-            let kind = if tagged("Exploit") {
-                return None;
-            } else if tagged("Patch") {
-                "patch"
-            } else if tagged("Mitigation") {
-                "mitigation"
-            } else if tagged("Release Notes") {
-                "release"
-            } else if tagged("Vendor Advisory") || from_vendor {
-                "vendor"
-            } else {
-                return None;
-            };
-            Some(Reference {
-                url: r.url.clone(),
-                kind,
-            })
-        })
-        .take(50)
-        .collect()
-}
-
-/// Only characters that are harmless in a terminal, HTML and BBCode.
-fn is_plain_https(url: &str) -> bool {
-    url.starts_with("https://")
-        && url.len() <= 500
-        && url
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !b"\"'<>[]\\`".contains(&b))
 }

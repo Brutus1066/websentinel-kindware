@@ -133,7 +133,7 @@ fn modern(scores: &[Score]) -> impl Iterator<Item = &Score> {
     scores.iter().filter(|s| !s.scheme.starts_with('2'))
 }
 
-fn issuer_name(score: &Score) -> &str {
+pub fn issuer_name(score: &Score) -> &str {
     match score.issuer.as_str() {
         NVD => "NVD",
         CISA_ADP => "CISA",

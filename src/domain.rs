@@ -1,6 +1,6 @@
 //! The facts every source is normalised into.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -75,16 +75,19 @@ pub struct Reference {
     pub kind: &'static str,
 }
 
-/// One advisory as reported by NVD.
+/// One advisory as reported by one source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub cve: String,
     pub title: String,
+    /// Written as a title, not cut from the description.
+    pub has_real_title: bool,
     pub summary: String,
-    pub rejected: bool,
-    pub upstream_status: String,
-    pub published: Option<DateTime<Utc>>,
-    pub updated: Option<DateTime<Utc>>,
+    /// `None` when the source does not track withdrawals.
+    pub rejected: Option<bool>,
+    pub upstream_status: Option<String>,
+    pub published: Option<Timestamp>,
+    pub updated: Option<Timestamp>,
     pub scores: Vec<Score>,
     pub affected: Vec<Affected>,
     pub references: Vec<Reference>,
@@ -101,7 +104,7 @@ impl Candidate {
         affected.sort_by_key(|a| serde_json::to_string(a).unwrap_or_default());
         affected.dedup();
         Evidence {
-            rejected: self.rejected,
+            rejected: self.rejected == Some(true),
             scores,
             affected,
         }
@@ -126,4 +129,14 @@ pub struct KevEntry {
     pub due_date: Option<String>,
     pub required_action: String,
     pub ransomware: String,
+}
+
+/// A release line, such as PHP 8.2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    pub latest: String,
+    pub supported: bool,
+    /// The day security fixes end or ended, when known.
+    pub ends: Option<String>,
 }

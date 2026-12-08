@@ -33,7 +33,7 @@
     "descriptions": [{ "lang": "en", "value": "DEMO: minor flaw in PHP, below the default threshold." }],
     "affected": [{ "source": "vendor@example.com", "affectedData": [{
       "vendor": "PHP Group", "product": "PHP",
-      "versions": [{ "version": "8.3.0", "lessThan": "8.3.99", "status": "affected" }] }] }],
+      "versions": [{ "version": "8.2.0", "lessThan": "8.2.35", "status": "affected" }] }] }],
     "metrics": { "cvssMetricV31": [{ "source": "vendor@example.com", "type": "Secondary",
       "cvssData": { "version": "3.1", "vectorString": "CVSS:3.1/AV:L/AC:H/PR:H/UI:N/S:U/C:L/I:N/A:N", "baseScore": 3.1 } }] }
   } },

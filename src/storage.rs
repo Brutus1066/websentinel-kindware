@@ -6,17 +6,21 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::clock::stamp;
-use crate::domain::{Affected, Basis, Candidate, Evidence, KevEntry, Score, Technology};
+use crate::clock::{days, stamp};
+use crate::domain::{Affected, Basis, Branch, Candidate, Evidence, KevEntry, Score, Technology};
+use crate::sources::epss::Likelihood;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_vendor_lists.sql"),
+];
 
 pub struct Storage {
     conn: Connection,
@@ -46,6 +50,8 @@ pub struct AdvisoryRow {
     pub updated: Option<String>,
     pub technologies: Vec<String>,
     pub kev_added: Option<String>,
+    /// EPSS, 0 to 1.
+    pub likelihood: Option<f64>,
     pub scores: Vec<Score>,
 }
 
@@ -74,18 +80,18 @@ pub struct Exploited {
 pub struct SourceRow {
     pub name: String,
     pub health: String,
-    pub last_attempt: Option<DateTime<Utc>>,
-    pub last_success: Option<DateTime<Utc>>,
-    pub next_retry: Option<DateTime<Utc>>,
+    pub last_attempt: Option<Timestamp>,
+    pub last_success: Option<Timestamp>,
+    pub next_retry: Option<Timestamp>,
     pub last_error: Option<String>,
 }
 
 impl SourceRow {
     /// Health as of now: a source that was fine long ago is stale, not fine.
-    pub fn health_at(&self, now: DateTime<Utc>, stale_after_hours: u32) -> &str {
-        let limit = TimeDelta::hours(stale_after_hours.into());
+    pub fn health_at(&self, now: Timestamp, stale_after_hours: u32) -> &str {
+        let limit = SignedDuration::from_hours(stale_after_hours.into());
         match self.last_success {
-            Some(at) if self.health == "ok" && now - at > limit => "stale",
+            Some(at) if self.health == "ok" && now.duration_since(at) > limit => "stale",
             _ => &self.health,
         }
     }
@@ -175,7 +181,7 @@ impl Storage {
         Ok(row)
     }
 
-    pub fn source_succeeded(&self, name: &str, now: DateTime<Utc>) -> Result<()> {
+    pub fn source_succeeded(&self, name: &str, now: Timestamp) -> Result<()> {
         self.conn.execute(
             "UPDATE sources SET health = 'ok', last_attempt = ?2, last_success = ?2,
              next_retry = NULL, last_error = NULL WHERE name = ?1",
@@ -187,10 +193,10 @@ impl Storage {
     pub fn source_failed(
         &self,
         name: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         health: &str,
         error: &str,
-        next_retry: Option<DateTime<Utc>>,
+        next_retry: Option<Timestamp>,
     ) -> Result<()> {
         self.conn.execute(
             "UPDATE sources SET health = ?2, last_attempt = ?3, last_error = ?4, next_retry = ?5
@@ -210,19 +216,26 @@ impl Storage {
             .with_context(|| format!("the saved position of {source} is damaged"))
     }
 
-    /// Stores NVD records, and the position they bring us to, in one step.
-    pub fn save_nvd<C: Serialize>(
+    /// Stores records, and the position they bring us to, in one step.
+    pub fn save<C: Serialize>(
         &mut self,
+        name: &str,
         candidates: &[Candidate],
         watched: &[Technology],
         cursor: Option<&C>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Counts> {
         let tx = self.conn.transaction()?;
-        let source = source_id(&tx, "nvd")?;
+        let source = source_id(&tx, name)?;
         let mut counts = Counts::default();
         for candidate in candidates {
             save_candidate(&tx, source, candidate, watched, now, &mut counts)?;
+            if name == "nvd" {
+                tx.execute(
+                    "UPDATE advisories SET last_checked = ?2 WHERE canonical_id = ?1",
+                    params![candidate.cve, stamp(now)],
+                )?;
+            }
         }
         if let Some(cursor) = cursor {
             save_cursor(&tx, source, cursor)?;
@@ -238,7 +251,7 @@ impl Storage {
         entries: &[KevEntry],
         watched: &[Technology],
         cursor: &C,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Counts> {
         let tx = self.conn.transaction()?;
         let source = source_id(&tx, "kev")?;
@@ -306,23 +319,108 @@ impl Storage {
     }
 
     /// Advisories to look up one by one: those NVD has not described yet,
-    /// then those not checked since `before`. Searches cannot find a record
+    /// then those not checked for a week. Searches cannot find a record
     /// again once it is withdrawn, because its description is replaced.
-    pub fn refresh_queue(&self, before: DateTime<Utc>, limit: u32) -> Result<Vec<String>> {
+    pub fn refresh_queue(&self, now: Timestamp, limit: u32) -> Result<Vec<String>> {
         let mut query = self.conn.prepare(
             "SELECT canonical_id FROM (
-                 SELECT a.canonical_id, a.last_checked, EXISTS (
+                 SELECT a.canonical_id, a.first_seen, a.last_checked, EXISTS (
                      SELECT 1 FROM observations o JOIN sources s ON s.id = o.source_id
-                     WHERE o.advisory_id = a.id AND s.name = 'nvd') AS described
+                     WHERE o.advisory_id = a.id AND s.name = 'nvd') AS described,
+                     EXISTS (SELECT 1 FROM scores WHERE advisory_id = a.id) AS scored
                  FROM advisories a)
-             WHERE described = 0 OR last_checked < ?1
-             ORDER BY described, last_checked, canonical_id LIMIT ?2",
+             WHERE last_checked < ?1
+                OR (described = 0 AND (last_checked = first_seen OR last_checked < ?3))
+             ORDER BY described, canonical_id NOT IN (SELECT cve FROM kev),
+                 scored, CASE WHEN described THEN last_checked END, canonical_id LIMIT ?2",
         )?;
-        let rows = query.query_map(params![stamp(before), limit], |r| r.get(0))?;
+        let rows = query.query_map(
+            params![stamp(now - days(7)), limit, stamp(now - days(1))],
+            |r| r.get(0),
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn mark_checked(&self, cve: &str, now: DateTime<Utc>) -> Result<()> {
+    /// Advisories to read from cve.org: never read ones, newest first, then
+    /// those without a public record a day ago, then the rest weekly.
+    pub fn cve_queue(&self, now: Timestamp, limit: u32) -> Result<Vec<String>> {
+        let mut query = self.conn.prepare(
+            "SELECT canonical_id FROM (
+                 SELECT a.canonical_id, a.cve_checked, EXISTS (
+                     SELECT 1 FROM observations o JOIN sources s ON s.id = o.source_id
+                     WHERE o.advisory_id = a.id AND s.name = 'cve') AS described
+                 FROM advisories a)
+             WHERE cve_checked IS NULL OR cve_checked < ?1
+                OR (described = 0 AND cve_checked < ?2)
+             ORDER BY cve_checked IS NOT NULL, described, cve_checked, canonical_id DESC
+             LIMIT ?3",
+        )?;
+        let (week, day) = (stamp(now - days(7)), stamp(now - days(1)));
+        let rows = query.query_map(params![week, day, limit], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_cve_checked(&self, cve: &str, now: Timestamp) -> Result<()> {
+        self.conn.execute(
+            "UPDATE advisories SET cve_checked = ?2 WHERE canonical_id = ?1",
+            params![cve, stamp(now)],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_likelihoods(&mut self, rows: &[Likelihood]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for row in rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO epss (cve, score, date) VALUES (?1, ?2, ?3)",
+                params![row.cve, row.score, row.date],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_branches(&mut self, product: Technology, branches: &[Branch]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM branches WHERE product_key = ?1",
+            [product.key()],
+        )?;
+        for b in branches {
+            tx.execute(
+                "INSERT OR REPLACE INTO branches (product_key, branch, latest, supported, ends)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![product.key(), b.name, b.latest, b.supported, b.ends],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn branches(&self, product: Technology) -> Result<Vec<Branch>> {
+        let mut query = self.conn.prepare(
+            "SELECT branch, latest, supported, ends FROM branches WHERE product_key = ?1",
+        )?;
+        let rows = query.query_map([product.key()], |r| {
+            Ok(Branch {
+                name: r.get(0)?,
+                latest: r.get(1)?,
+                supported: r.get(2)?,
+                ends: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The date CISA listed a flaw as exploited, whatever product it is in.
+    pub fn exploited_since(&self, cve: &str) -> Result<Option<String>> {
+        let mut query = self
+            .conn
+            .prepare_cached("SELECT date_added FROM kev WHERE cve = ?1")?;
+        Ok(query.query_row([cve], |r| r.get(0)).optional()?)
+    }
+
+    pub fn mark_checked(&self, cve: &str, now: Timestamp) -> Result<()> {
         self.conn.execute(
             "UPDATE advisories SET last_checked = ?2 WHERE canonical_id = ?1",
             params![cve, stamp(now)],
@@ -334,8 +432,9 @@ impl Storage {
     pub fn advisories(&self) -> Result<Vec<AdvisoryRow>> {
         let mut query = self.conn.prepare(
             "SELECT a.id, a.canonical_id, COALESCE(k.name, a.title), a.status = 'rejected',
-                    a.published_at, a.updated_at, k.date_added
+                    a.published_at, a.updated_at, k.date_added, e.score
              FROM advisories a LEFT JOIN kev k ON k.cve = a.canonical_id
+             LEFT JOIN epss e ON e.cve = a.canonical_id
              ORDER BY COALESCE(a.published_at, a.first_seen) DESC, a.canonical_id DESC",
         )?;
         let mut products = self.conn.prepare(
@@ -365,6 +464,7 @@ impl Storage {
                 published: r.get(4)?,
                 updated: r.get(5)?,
                 kev_added: r.get(6)?,
+                likelihood: r.get(7)?,
                 technologies: technologies.collect::<rusqlite::Result<_>>()?,
                 scores: scores.collect::<rusqlite::Result<_>>()?,
             });
@@ -423,7 +523,10 @@ impl Storage {
         }
 
         let mut query = self.conn.prepare(
-            "SELECT url, kind FROM advisory_references WHERE advisory_id = ?1 ORDER BY kind, url",
+            // Several sources link to the same page. The first kind in the
+            // alphabet is also the most useful one: mitigation, patch, ...
+            "SELECT url, MIN(kind) AS best FROM advisory_references WHERE advisory_id = ?1
+             GROUP BY url ORDER BY best, url",
         )?;
         let references = query
             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -463,13 +566,18 @@ impl Storage {
         }))
     }
 
-    /// Ids of advisories with an event at or after `since`.
-    pub fn changed_since(&self, since: DateTime<Utc>) -> Result<HashSet<String>> {
+    /// Ids of advisories with an event at or after `since`. An old advisory
+    /// that is only new to this database is not news, unless it is exploited.
+    pub fn changed_since(&self, since: Timestamp, old_days: u32) -> Result<HashSet<String>> {
         let mut query = self.conn.prepare(
             "SELECT DISTINCT a.canonical_id FROM events e
-             JOIN advisories a ON a.id = e.advisory_id WHERE e.created_at >= ?1",
+             JOIN advisories a ON a.id = e.advisory_id
+             WHERE e.created_at >= ?1 AND (e.kind <> 'new_advisory'
+                 OR a.published_at IS NULL
+                 OR julianday(e.created_at) - julianday(a.published_at) <= ?2
+                 OR a.canonical_id IN (SELECT cve FROM kev))",
         )?;
-        let rows = query.query_map([stamp(since)], |r| r.get(0))?;
+        let rows = query.query_map(params![stamp(since), old_days], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -481,9 +589,8 @@ fn version(conn: &Connection) -> Result<usize> {
     Ok(usize::try_from(version)?)
 }
 
-fn parse_time(text: Option<String>) -> Option<DateTime<Utc>> {
-    let time = DateTime::parse_from_rfc3339(&text?).ok()?;
-    Some(time.with_timezone(&Utc))
+fn parse_time(text: Option<String>) -> Option<Timestamp> {
+    text?.parse().ok()
 }
 
 fn source_id(tx: &Transaction, name: &str) -> Result<i64> {
@@ -517,7 +624,7 @@ impl Stored {
         version: &str,
         before: Option<&Value>,
         after: Option<&Value>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<()> {
         let hash = sha256(&json!([self.cve, kind, version, before, after]).to_string());
         tx.execute(
@@ -565,7 +672,7 @@ fn insert(
     cve: &str,
     title: &str,
     summary: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Stored> {
     tx.execute(
         "INSERT INTO advisories (canonical_id, title, summary, status, first_seen, last_checked)
@@ -588,7 +695,7 @@ fn add_product(
     id: i64,
     product: Technology,
     reason: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO advisory_products (advisory_id, product_key, reason, first_seen)
@@ -610,7 +717,7 @@ fn save_candidate(
     source: i64,
     candidate: &Candidate,
     watched: &[Technology],
-    now: DateTime<Utc>,
+    now: Timestamp,
     counts: &mut Counts,
 ) -> Result<()> {
     let existing = find(tx, &candidate.cve)?;
@@ -623,7 +730,7 @@ fn save_candidate(
             id,
             cve: candidate.cve.clone(),
         },
-        None if relevant && !candidate.rejected => insert(
+        None if relevant && candidate.rejected != Some(true) => insert(
             tx,
             &candidate.cve,
             &candidate.title,
@@ -652,7 +759,7 @@ fn save_candidate(
 
     // A withdrawn record arrives empty. Keep what was known before it.
     let mut new = candidate.evidence();
-    if let (true, Some(old)) = (candidate.rejected, &old) {
+    if let (true, Some(old)) = (new.rejected, &old) {
         new.scores.clone_from(&old.scores);
         new.affected.clone_from(&old.affected);
     }
@@ -673,16 +780,27 @@ fn save_candidate(
     let event = |kind: &str, before: Option<Value>, after: Value| {
         stored.event(tx, kind, &updated, before.as_ref(), Some(&after), now)
     };
+    // Only a source that changes its mind changes the status. Otherwise one
+    // that is slow to notice would keep undoing the others.
+    let was: bool = tx.query_row(
+        "SELECT status = 'rejected' FROM advisories WHERE id = ?1",
+        [stored.id],
+        |r| r.get(0),
+    )?;
+    let changed_its_mind = old.as_ref().is_some_and(|o| o.rejected) != new.rejected;
+    if changed_its_mind && was != new.rejected {
+        let (status, kind) = match new.rejected {
+            true => ("rejected", "withdrawn"),
+            false => ("active", "reinstated"),
+        };
+        tx.execute(
+            "UPDATE advisories SET status = ?2 WHERE id = ?1",
+            params![stored.id, status],
+        )?;
+        event(kind, Some(json!(was)), json!(new.rejected))?;
+    }
     match old {
         Some(old) => {
-            if old.rejected != new.rejected {
-                let kind = if new.rejected {
-                    "withdrawn"
-                } else {
-                    "reinstated"
-                };
-                event(kind, Some(json!(old.rejected)), json!(new.rejected))?;
-            }
             if old.scores != new.scores {
                 event("score_changed", Some(json!(old.scores)), json!(new.scores))?;
             }
@@ -699,7 +817,7 @@ fn save_candidate(
             event("new_advisory", None, json!(new))?;
             counts.new += 1;
         }
-        // First NVD details for an advisory already announced through CISA.
+        // First details from this source for an advisory already announced.
         None => {}
     }
     Ok(())
@@ -711,32 +829,48 @@ fn update_details(
     source: i64,
     stored: &Stored,
     candidate: &Candidate,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE advisories SET status = ?2, upstream_status = ?3, published_at = ?4,
-             updated_at = ?5, last_checked = ?6
-         WHERE id = ?1",
-        params![
-            stored.id,
-            if candidate.rejected {
-                "rejected"
-            } else {
-                "active"
-            },
-            candidate.upstream_status,
-            candidate.published.map(stamp),
-            candidate.updated.map(stamp),
-            stamp(now),
-        ],
-    )?;
-    if candidate.rejected {
-        return Ok(());
+    let published = candidate.published.map(stamp);
+    let rank = match candidate.rejected {
+        None => {
+            // A project's list: dates are rough, so they only fill a gap.
+            tx.execute(
+                "UPDATE advisories SET published_at = COALESCE(published_at, ?2) WHERE id = ?1",
+                params![stored.id, published],
+            )?;
+            2
+        }
+        Some(rejected) => {
+            tx.execute(
+                "UPDATE advisories SET upstream_status = COALESCE(?2, upstream_status),
+                     published_at = COALESCE(?3, published_at), updated_at = COALESCE(?4, updated_at)
+                 WHERE id = ?1",
+                params![
+                    stored.id,
+                    candidate.upstream_status,
+                    published,
+                    candidate.updated.map(stamp),
+                ],
+            )?;
+            if rejected {
+                return Ok(());
+            }
+            i64::from(candidate.has_real_title)
+        }
+    };
+    if !candidate.title.is_empty() {
+        tx.execute(
+            "UPDATE advisories SET title = ?2, title_rank = ?3 WHERE id = ?1 AND title_rank <= ?3",
+            params![stored.id, candidate.title, rank],
+        )?;
     }
-    tx.execute(
-        "UPDATE advisories SET title = ?2, summary = ?3 WHERE id = ?1",
-        params![stored.id, candidate.title, candidate.summary],
-    )?;
+    if !candidate.summary.is_empty() {
+        tx.execute(
+            "UPDATE advisories SET summary = ?2 WHERE id = ?1",
+            params![stored.id, candidate.summary],
+        )?;
+    }
     for affected in &candidate.affected {
         let reason = format!("named as affected by {}", affected.issuer);
         add_product(tx, stored.id, affected.product, &reason, now)?;
@@ -814,17 +948,45 @@ mod tests {
         let path = dir.path().join("test.db");
         Storage::create_or_upgrade(&path).unwrap();
 
-        let broken = [MIGRATIONS[0], "CREATE TABLE extra (x); SELECT broken;"];
+        let broken = [MIGRATIONS, &["CREATE TABLE extra (x); SELECT broken;"]].concat();
         let conn = Connection::open(&path).unwrap();
         assert!(Storage::prepare(conn, Some(&path), &broken).is_err());
-        assert!(dir.path().join("test.v1.backup.db").exists());
+        let backup = format!("test.v{}.backup.db", MIGRATIONS.len());
+        assert!(dir.path().join(backup).exists());
         Storage::open(&path).unwrap().check().unwrap();
 
         // Only works if the failed attempt left no `extra` table behind.
-        let good = [MIGRATIONS[0], "CREATE TABLE extra (x);"];
+        let good = [MIGRATIONS, &["CREATE TABLE extra (x);"]].concat();
         let conn = Connection::open(&path).unwrap();
         Storage::prepare(conn, Some(&path), &good).unwrap();
         let error = Storage::open(&path).err().unwrap().to_string();
         assert!(error.contains("newer version"), "{error}");
+    }
+
+    #[test]
+    fn a_database_from_version_0_1_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let conn = Connection::open(&path).unwrap();
+        let old = Storage::prepare(conn, None, &MIGRATIONS[..1]).unwrap();
+        old.conn
+            .execute_batch(
+                "INSERT INTO advisories
+                     (canonical_id, title, summary, status, first_seen, last_checked)
+                 VALUES ('CVE-1900-0001', 'Old', '', 'active', '2026', '2026');
+                 UPDATE sources SET cursor_json = '{\"kept\":1}' WHERE name = 'nvd';",
+            )
+            .unwrap();
+        drop(old);
+        assert!(Storage::open(&path).is_err(), "reading must not upgrade");
+        let new = Storage::create_or_upgrade(&path).unwrap();
+        assert!(dir.path().join("test.v1.backup.db").exists());
+        assert_eq!(new.advisories().unwrap()[0].title, "Old");
+        assert_eq!(new.cursor::<Value>("nvd").unwrap(), json!({ "kept": 1 }));
+        for (name, _, _) in crate::config::Config::default().feeds() {
+            new.source(name).unwrap();
+        }
+        let queue = new.cve_queue(Timestamp::now(), 10).unwrap();
+        assert_eq!(queue, ["CVE-1900-0001"]);
     }
 }

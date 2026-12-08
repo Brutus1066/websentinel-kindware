@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 
+use crate::assess;
 use crate::domain::{Affected, Basis};
-use crate::policy::CISA_ADP;
 
 const FOOTER: &str = "WebSentinel by LAZYFROG | kindware.dev";
 const NVD_NOTICE: &str =
@@ -62,6 +62,11 @@ pub fn describe(affected: &Affected) -> Vec<String> {
                 // Some Apache records repeat the product name here.
                 let from = from.trim_start_matches("Apache HTTP Server ");
                 let mut line = match (text(v, "lessThan"), text(v, "lessThanOrEqual")) {
+                    (Some(end), _) if from == "0" && end == "*" => {
+                        format!("{product}, every version")
+                    }
+                    (Some(end), _) if from == "0" => format!("{product} before {end}"),
+                    (None, Some(end)) if from == "0" => format!("{product} through {end}"),
                     (Some(end), _) if end == "*" => {
                         format!("{product} {from} onwards (no end stated)")
                     }
@@ -73,6 +78,15 @@ pub fn describe(affected: &Affected) -> Vec<String> {
                     line.push_str(" (the source lists exceptions)");
                 }
                 found.push(line);
+            }
+            let fixed: Vec<_> = versions
+                .into_iter()
+                .flatten()
+                .filter(|v| v["status"] == "unaffected" && assess::rank(affected) == 0)
+                .filter_map(|v| text(v, "version"))
+                .collect();
+            if !fixed.is_empty() {
+                found.push(format!("{product} fixed in {}", fixed.join(" and ")));
             }
             if found.is_empty() {
                 found.push(format!("{product}: affected, versions not stated"));
@@ -138,16 +152,13 @@ fn condition_note(affected: &Affected) -> Option<String> {
     (!parts.is_empty()).then(|| format!(" ({})", parts.join("; ")))
 }
 
-/// Vendor statements when there are any, otherwise NVD's. No duplicates.
+/// What the issuer closest to the code says about each product. The others
+/// mostly repeat it in their own words.
 pub fn describe_all(affected: &[Affected]) -> Vec<String> {
-    let has_vendor = affected.iter().any(|a| a.basis == Basis::Vendor);
-    // CISA restates ranges in its own words; the issuer's are enough.
-    let has_issuer = affected
-        .iter()
-        .any(|a| a.basis == Basis::Vendor && a.issuer != CISA_ADP);
     let mut lines = Vec::new();
     for a in affected {
-        if (has_vendor && a.basis == Basis::Cpe) || (has_issuer && a.issuer == CISA_ADP) {
+        let same = affected.iter().filter(|other| other.product == a.product);
+        if same.map(assess::rank).min() != Some(assess::rank(a)) {
             continue;
         }
         for line in describe(a) {

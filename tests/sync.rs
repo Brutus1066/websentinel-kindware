@@ -3,19 +3,19 @@
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use websentinel::clock::Clock;
+use websentinel::clock::{Clock, days};
 use websentinel::collect::{Outcome, SourceReport, Sync};
 use websentinel::config::Config;
 use websentinel::http::{FetchError, Response, Transport};
 use websentinel::sources::kev;
 use websentinel::storage::Storage;
 
-struct FakeClock(Cell<DateTime<Utc>>);
+struct FakeClock(Cell<Timestamp>);
 
 impl Clock for FakeClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         self.0.get()
     }
     fn sleep(&self, duration: Duration) {
@@ -33,7 +33,7 @@ struct Server {
 }
 
 impl Transport for Server {
-    fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<Response, FetchError> {
+    fn send(&self, url: &str, _: &[(&str, &str)], _: Option<&str>) -> Result<Response, FetchError> {
         self.seen.borrow_mut().push(url.to_string());
         if url == kev::URL {
             return Ok(ok(&self.kev.borrow()));
@@ -53,7 +53,10 @@ impl World {
     /// Watches PHP only, which NVD is asked about with two queries.
     fn new(nvd: impl Fn(&str) -> Response + 'static) -> Self {
         let start = "2026-12-01T00:00:00Z".parse().unwrap();
-        let text = "schema_version = 1\n[watch]\ntechnologies = [\"php\"]\n";
+        let mut text = "schema_version = 1\n[watch]\ntechnologies = [\"php\"]\n".to_string();
+        for off in ["projects", "cve", "epss", "lifecycle"] {
+            text += &format!("[sources.{off}]\nenabled = false\n");
+        }
         Self {
             server: Server {
                 nvd: RefCell::new(Box::new(nvd)),
@@ -61,7 +64,7 @@ impl World {
                 seen: RefCell::default(),
             },
             clock: FakeClock(Cell::new(start)),
-            config: Config::parse(text).unwrap(),
+            config: Config::parse(&text).unwrap(),
             store: Storage::in_memory().unwrap(),
         }
     }
@@ -86,7 +89,7 @@ impl World {
         self.sync().pop().unwrap()
     }
 
-    fn pass(&self, time: TimeDelta) {
+    fn pass(&self, time: SignedDuration) {
         self.clock.0.set(self.clock.0.get() + time);
     }
 
@@ -180,7 +183,7 @@ fn repeated_records_create_one_advisory_and_one_event() {
     let first = world.sync_nvd();
     assert_eq!(first.outcome, Outcome::Complete);
     assert_eq!(first.counts.new, 3);
-    world.pass(TimeDelta::hours(1));
+    world.pass(SignedDuration::from_hours(1));
     let second = world.sync_nvd();
     assert_eq!((second.counts.new, second.counts.changed), (0, 0));
     assert_eq!(world.ids().len(), 3);
@@ -209,7 +212,7 @@ fn interrupted_window_resumes_at_the_next_page() {
     };
     let (_, end) = window(&world);
 
-    world.pass(TimeDelta::hours(5));
+    world.pass(SignedDuration::from_hours(5));
     world.serve(pages(three(), 1));
     assert_eq!(world.sync_nvd().outcome, Outcome::Complete);
     assert_eq!(window(&world), (2, end), "same window, third page");
@@ -239,7 +242,7 @@ fn window_restarts_when_records_shift() {
 fn next_sync_overlaps_the_last_one() {
     let mut world = World::new(pages(vec![], 10));
     world.sync();
-    world.pass(TimeDelta::days(200));
+    world.pass(days(200));
     world.serve(pages(vec![], 10));
     world.sync();
     let seen = world.server.seen.borrow();
@@ -264,7 +267,7 @@ fn unreadable_record_is_reported_and_retried() {
         vec![php("CVE-1900-0009", 8.0), php("CVE-1900-0001", 9.0)],
         10,
     ));
-    world.pass(TimeDelta::days(3));
+    world.pass(days(3));
     assert_eq!(world.sync_nvd().outcome, Outcome::Complete);
     let seen = world.server.seen.borrow();
     let start = seen
@@ -298,7 +301,7 @@ fn garbage_and_rate_limits_are_told_apart() {
     world.serve(pages(three(), 10));
     assert!(matches!(world.sync_nvd().outcome, Outcome::Incomplete(_)));
     assert_eq!(*world.server.seen.borrow(), [kev::URL]);
-    world.pass(TimeDelta::minutes(31));
+    world.pass(SignedDuration::from_mins(31));
     assert_eq!(world.sync_nvd().outcome, Outcome::Complete);
 }
 
@@ -325,7 +328,7 @@ fn changes_and_withdrawal_are_recorded() {
     let mut raised = php("CVE-1900-0001", 9.0);
     raised["cve"]["lastModified"] = json!("2026-12-01T00:00:00.000");
     world.serve(pages(vec![raised], 10));
-    world.pass(TimeDelta::days(1));
+    world.pass(days(1));
     assert_eq!(world.sync_nvd().counts.changed, 1);
 
     // Searches no longer find a withdrawn record; only a direct lookup does.
@@ -341,7 +344,7 @@ fn changes_and_withdrawal_are_recorded() {
             nothing(url)
         }
     });
-    world.pass(TimeDelta::days(8));
+    world.pass(days(8));
     world.sync();
     assert_eq!(
         world.events("CVE-1900-0001"),
@@ -413,5 +416,8 @@ fn old_success_becomes_stale() {
     let source = world.store.source("nvd").unwrap();
     let now = world.clock.now();
     assert_eq!(source.health_at(now, 24), "ok");
-    assert_eq!(source.health_at(now + TimeDelta::hours(25), 24), "stale");
+    assert_eq!(
+        source.health_at(now + SignedDuration::from_hours(25), 24),
+        "stale"
+    );
 }
