@@ -1,6 +1,7 @@
 //! Typed configuration. Unknown keys are errors, so a typo cannot quietly
 //! turn a source or a threshold off.
 
+use crate::sources::github;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -43,6 +44,8 @@ pub struct Config {
     pub sources: Sources,
     #[serde(default)]
     pub sites: Vec<Site>,
+    #[serde(default)]
+    pub notify: Notify,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -58,6 +61,9 @@ pub struct Policy {
 pub struct Watch {
     technologies: Vec<String>,
     pub initial_backfill_days: u32,
+    pub every_hours: u32,
+    /// GitHub projects whose security advisories you want to hear about.
+    pub repositories: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -86,6 +92,37 @@ pub struct Nvd {
 pub struct Feed {
     pub enabled: bool,
     pub stale_after_hours: u32,
+}
+
+/// Where `websentinel watch` sends news, besides the screen.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Notify {
+    pub desktop: bool,
+    /// Name of the environment variable holding the address, never the
+    /// address, which usually contains a secret.
+    pub webhook_env: String,
+    pub format: WebhookFormat,
+    pub send_site_names: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookFormat {
+    Discord,
+    Slack,
+    Text,
+}
+
+impl Default for Notify {
+    fn default() -> Self {
+        Self {
+            desktop: false,
+            webhook_env: String::new(),
+            format: WebhookFormat::Text,
+            send_site_names: false,
+        }
+    }
 }
 
 /// What one of your sites runs. Used by `websentinel check` only.
@@ -131,6 +168,7 @@ impl Default for Config {
             watch: Watch::default(),
             sources: Sources::default(),
             sites: Vec::new(),
+            notify: Notify::default(),
         }
     }
 }
@@ -153,6 +191,8 @@ impl Default for Watch {
                 .map(|t| t.key().to_string())
                 .collect(),
             initial_backfill_days: 30,
+            every_hours: 6,
+            repositories: Vec::new(),
         }
     }
 }
@@ -204,6 +244,10 @@ impl Config {
         all.push(feed("cve", &s.cve));
         all.push(feed("epss", &s.epss));
         all.push(feed("lifecycle", &s.lifecycle));
+        if !self.watch.repositories.is_empty() {
+            // Naming a project is what switches this on.
+            all.push(("github", true, s.projects.stale_after_hours));
+        }
         all
     }
 
@@ -276,6 +320,29 @@ impl Config {
                 ));
             }
         }
+        let repositories = &self.watch.repositories;
+        // GitHub allows 60 requests an hour without signing in.
+        if repositories.len() > 10 {
+            problems.push("watch.repositories can hold 10 projects".into());
+        }
+        for name in repositories {
+            if !github::is_repository(name) {
+                problems.push(format!(
+                    "watch.repositories: write {name:?} as owner/name, \
+                     such as composer/composer"
+                ));
+            }
+        }
+        if !(1..=168).contains(&self.watch.every_hours) {
+            problems.push("watch.every_hours must be between 1 and 168".into());
+        }
+        if !self.notify.webhook_env.is_empty() && !is_env_name(&self.notify.webhook_env) {
+            problems.push(
+                "notify.webhook_env must be the NAME of an environment variable in capitals, \
+                 such as WEBSENTINEL_WEBHOOK, not the address itself"
+                    .into(),
+            );
+        }
         for (index, site) in self.sites.iter().enumerate() {
             let name = match site.name.as_str() {
                 "" => format!("sites, number {}", index + 1),
@@ -296,12 +363,7 @@ impl Config {
                 }
             }
         }
-        let name = &self.sources.nvd.api_key_env;
-        let is_env_name = name.starts_with(|c: char| c.is_ascii_uppercase())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-        if !is_env_name {
+        if !is_env_name(&self.sources.nvd.api_key_env) {
             // Do not repeat the value: it may be a pasted key.
             problems.push(
                 "sources.nvd.api_key_env must be the NAME of an environment variable in capitals, \
@@ -311,6 +373,13 @@ impl Config {
         }
         problems
     }
+}
+
+fn is_env_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 #[cfg(test)]

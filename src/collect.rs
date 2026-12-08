@@ -12,7 +12,7 @@ use crate::config::{Config, project_feed};
 use crate::domain::Technology;
 use crate::http::{FetchError, Fetcher, Transport};
 use crate::products::{self, Query};
-use crate::sources::{cve, epss, kev, lifecycle, nvd, vendor};
+use crate::sources::{cve, epss, github, kev, lifecycle, nvd, vendor};
 use crate::storage::{Counts, Storage};
 use crate::text::clean;
 
@@ -96,6 +96,7 @@ impl Sync<'_> {
             "cve" => self.cve(store, &mut counts),
             "epss" => self.epss(store),
             "lifecycle" => self.lifecycle(store),
+            "github" => self.github(store),
             _ => self.project(store, name, &mut counts),
         };
         let now = self.clock.now();
@@ -144,6 +145,30 @@ impl Sync<'_> {
         };
         counts.add(store.replace_kev(&entries, &cursor.watched, &cursor, self.clock.now())?);
         Ok(())
+    }
+
+    /// A misspelt or renamed project must not hide the news of the others.
+    fn github(&self, store: &mut Storage) -> Result<(), Stop> {
+        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
+        let mut failed = None;
+        for repository in &self.config.watch.repositories {
+            (self.progress)(&format!("{repository}: advisories on GitHub"));
+            let notices = fetcher
+                .get(&github::url(repository), &[])
+                .and_then(|response| {
+                    github::parse(repository, &response.body).map_err(FetchError::Malformed)
+                });
+            match notices {
+                Ok(notices) => store.replace_notices(repository, &notices)?,
+                // No use asking for the rest.
+                Err(error @ FetchError::RateLimited { .. }) => return Err(error.into()),
+                Err(error) => {
+                    let named = format!("{repository}: {error}");
+                    failed.get_or_insert(FetchError::Malformed(named));
+                }
+            }
+        }
+        failed.map_or(Ok(()), |error| Err(error.into()))
     }
 
     fn project(

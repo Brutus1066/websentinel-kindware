@@ -14,6 +14,11 @@ include_unscored = true
 technologies = ["php", "apache-httpd", "nginx"]
 # How far back the first sync looks.
 initial_backfill_days = 30
+# Hours between rounds of `websentinel watch`.
+every_hours = 6
+# GitHub projects whose security advisories you want to hear about, up to 10,
+# such as ["WordPress/wordpress-develop", "composer/composer"].
+repositories = []
 
 [sources.nvd]
 enabled = true
@@ -47,7 +52,18 @@ stale_after_hours = 24
 enabled = true
 stale_after_hours = 24
 
-# What your sites run, for `websentinel check`. Stays on this computer.
+# Where `websentinel watch` sends news, besides the screen.
+[notify]
+desktop = false
+# For a Discord, Slack or ntfy address: put it in an environment variable and
+# write that variable's NAME here, such as "WEBSENTINEL_WEBHOOK".
+webhook_env = ""
+# "discord", "slack" or "text" (ntfy and most others)
+format = "text"
+# The address's owner sees "site 1" instead of your site names.
+send_site_names = false
+
+# What your sites run, for `websentinel check` and `watch`. Stays on this computer.
 # Remove the # signs and change the values. Add one block per site.
 #
 # [[sites]]

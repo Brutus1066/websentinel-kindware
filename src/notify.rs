@@ -1,0 +1,452 @@
+//! `websentinel watch`: works out what is new since the last round, and says
+//! it once on each channel. A message that cannot be delivered is tried
+//! again next round.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::time::Duration;
+
+use anyhow::Result;
+use jiff::SignedDuration;
+use serde_json::json;
+
+use crate::check::{Checked, Checker};
+use crate::clock::Clock;
+use crate::config::{Config, WebhookFormat};
+use crate::http::Transport;
+use crate::status::source_states;
+use crate::storage::Storage;
+use crate::text::clean;
+
+/// Ids named in one line before the rest are only counted.
+const NAMED: usize = 3;
+
+pub enum Channel {
+    Screen,
+    Desktop,
+    Webhook {
+        /// Secret: never printed or logged.
+        url: Option<String>,
+        format: WebhookFormat,
+        site_names: bool,
+    },
+}
+
+impl Channel {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::Desktop => "desktop",
+            Self::Webhook { .. } => "webhook",
+        }
+    }
+}
+
+/// The screen, plus whatever the configuration asks for.
+pub fn channels(config: &Config) -> Vec<Channel> {
+    let notify = &config.notify;
+    let mut found = vec![Channel::Screen];
+    if notify.desktop {
+        found.push(Channel::Desktop);
+    }
+    if !notify.webhook_env.is_empty() {
+        let url = std::env::var(&notify.webhook_env).ok();
+        found.push(Channel::Webhook {
+            url: url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+            format: notify.format,
+            site_names: notify.send_site_names,
+        });
+    }
+    found
+}
+
+/// One thing worth saying once.
+struct News {
+    key: String,
+    /// Which site, counted from 1. `None` for news about WebSentinel itself.
+    site: Option<usize>,
+    /// What it is about, such as `php 8.4.1`.
+    subject: String,
+    kind: Kind,
+}
+
+#[derive(PartialEq)]
+enum Kind {
+    Flaw {
+        cve: String,
+        update: Option<String>,
+    },
+    Exploited {
+        cve: String,
+        update: Option<String>,
+    },
+    Unsupported(String),
+    Problem,
+    /// An advisory of a watched GitHub project.
+    Project {
+        severity: String,
+        url: String,
+    },
+}
+
+/// Checks every site and tells each channel what it has not heard yet.
+/// Returns whether every message got through.
+pub fn round(
+    config: &Config,
+    store: &mut Storage,
+    transport: &dyn Transport,
+    clock: &dyn Clock,
+    channels: &[Channel],
+    out: &mut impl Write,
+) -> Result<bool> {
+    let news = collect(config, store, transport, clock, out)?;
+    let mut delivered = true;
+    for channel in channels {
+        let mut fresh = Vec::new();
+        for item in &news {
+            if !store.was_sent(&item.key, channel.name())? {
+                fresh.push(item);
+            }
+        }
+        if fresh.is_empty() {
+            if matches!(channel, Channel::Screen) {
+                writeln!(out, "Nothing new.")?;
+            }
+            continue;
+        }
+        let result = match channel {
+            Channel::Screen => {
+                writeln!(out, "{}", message(config, &fresh, true))?;
+                Ok(())
+            }
+            Channel::Desktop => desktop(&message(config, &fresh, true)),
+            Channel::Webhook {
+                url,
+                format,
+                site_names,
+            } => webhook(
+                url.as_deref(),
+                *format,
+                &message(config, &fresh, *site_names),
+            ),
+        };
+        match result {
+            Ok(()) => {
+                let keys: Vec<_> = fresh.iter().map(|n| n.key.as_str()).collect();
+                store.mark_sent(&keys, channel.name(), clock.now())?;
+            }
+            Err(why) => {
+                delivered = false;
+                writeln!(
+                    out,
+                    "WARNING {}: not delivered, will try again ({why})",
+                    channel.name()
+                )?;
+            }
+        }
+    }
+    Ok(delivered)
+}
+
+fn collect(
+    config: &Config,
+    store: &Storage,
+    transport: &dyn Transport,
+    clock: &dyn Clock,
+    out: &mut impl Write,
+) -> Result<Vec<News>> {
+    let mut news = Vec::new();
+    // Silence must not look like safety, so old data is news too.
+    for source in source_states(config, store, clock.now())? {
+        if source.outdated {
+            let since = source.last_success.map_or("never worked".into(), |at| {
+                format!("last worked {}", &at.to_string()[..10])
+            });
+            news.push(News {
+                key: format!("source|{}|{:?}", source.name, source.last_success),
+                site: None,
+                subject: format!("{} is out of date, {since}", source.name),
+                kind: Kind::Problem,
+            });
+        }
+    }
+    // Only recent ones, so that adding a project does not bring years of news.
+    let days = SignedDuration::from_hours(24 * i64::from(config.watch.initial_backfill_days));
+    let since = (clock.now() - days).to_string();
+    for notice in store.notices(&config.watch.repositories)? {
+        if notice.published.as_str() >= &since[..10] {
+            news.push(News {
+                key: format!("github|{}|{}", notice.repository, notice.id),
+                site: None,
+                subject: notice.repository.clone(),
+                kind: Kind::Project {
+                    url: notice.url(),
+                    severity: notice.severity,
+                },
+            });
+        }
+    }
+    let checker = Checker::new(config, store, transport, clock)?;
+    for (index, site) in config.sites.iter().enumerate() {
+        match checker.site(site) {
+            Ok(results) => {
+                for checked in &results {
+                    site_news(&site.name, index + 1, checked, &mut news);
+                }
+            }
+            Err(error) => writeln!(
+                out,
+                "WARNING cannot check {}: {error:#}",
+                clean(&site.name, 80)
+            )?,
+        }
+    }
+    Ok(news)
+}
+
+fn site_news(site: &str, number: usize, checked: &Checked, news: &mut Vec<News>) {
+    let subject = format!("{} {}", checked.product, checked.version);
+    let base = format!("{site}|{subject}");
+    let mut add = |key: String, kind: Kind| {
+        news.push(News {
+            key,
+            site: Some(number),
+            subject: subject.clone(),
+            kind,
+        });
+    };
+    let update = checked.notes.iter().find(|n| n.starts_with("UPDATE"));
+    if !checked.supported {
+        let note = checked.notes.iter().find(|n| !n.starts_with("UPDATE"));
+        let note = note.cloned().unwrap_or_default();
+        add(format!("eol|{base}"), Kind::Unsupported(note));
+    }
+    for finding in checked.affected.iter().filter(|f| f.included) {
+        let (cve, update) = (finding.id.clone(), update.cloned());
+        add(
+            format!("flaw|{base}|{cve}"),
+            Kind::Flaw {
+                cve: cve.clone(),
+                update: update.clone(),
+            },
+        );
+        if finding.known_exploited_since.is_some() {
+            add(
+                format!("exploited|{base}|{cve}"),
+                Kind::Exploited { cve, update },
+            );
+        }
+    }
+}
+
+/// A few lines, built only from ids, versions and your own site names, so a
+/// source's prose never reaches a chat window.
+fn message(config: &Config, news: &[&News], site_names: bool) -> String {
+    #[derive(Default)]
+    struct Group<'a> {
+        flaws: Vec<&'a str>,
+        exploited: Vec<&'a str>,
+        unsupported: Option<&'a str>,
+        update: Option<&'a str>,
+    }
+    let mut groups: BTreeMap<(usize, &str), Group> = BTreeMap::new();
+    let mut lines = Vec::new();
+    // Per GitHub project: the (severity, address) of each new advisory.
+    let mut projects: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for item in news {
+        let Some(site) = item.site else {
+            match &item.kind {
+                Kind::Project { severity, url } => {
+                    let list = projects.entry(&item.subject).or_default();
+                    list.push((severity, url));
+                }
+                _ => lines.push(format!("Warning: {}", item.subject)),
+            }
+            continue;
+        };
+        let group = groups.entry((site, &item.subject)).or_default();
+        match &item.kind {
+            Kind::Flaw { cve, update } => {
+                group.flaws.push(cve);
+                group.update = update.as_deref();
+            }
+            Kind::Exploited { cve, update } => {
+                group.exploited.push(cve);
+                group.update = update.as_deref();
+            }
+            Kind::Unsupported(note) => group.unsupported = Some(note),
+            Kind::Problem | Kind::Project { .. } => {}
+        }
+    }
+    let named = |ids: &[&str]| {
+        let mut text = ids[..ids.len().min(NAMED)].join(", ");
+        if ids.len() > NAMED {
+            text += &format!(" and {} more", ids.len() - NAMED);
+        }
+        text
+    };
+    for ((site, subject), group) in groups {
+        let name = match config.sites.get(site - 1) {
+            Some(s) if site_names => clean(&s.name, 60),
+            _ => format!("site {site}"),
+        };
+        let mut parts = Vec::new();
+        if !group.exploited.is_empty() {
+            parts.push(format!("BEING EXPLOITED: {}", named(&group.exploited)));
+        }
+        let others: Vec<_> = group
+            .flaws
+            .into_iter()
+            .filter(|f| !group.exploited.contains(f))
+            .collect();
+        if !others.is_empty() {
+            let word = if others.len() == 1 { "flaw" } else { "flaws" };
+            parts.push(format!("{} new {word}: {}", others.len(), named(&others)));
+        }
+        parts.extend(group.unsupported.map(String::from));
+        parts.extend(group.update.map(String::from));
+        lines.push(format!("{name}, {subject}. {}", parts.join(". ")));
+    }
+    lines.extend(projects.into_iter().map(project_line));
+    lines.join("\n")
+}
+
+/// One line per project, however many it published.
+fn project_line((repository, list): (&str, Vec<(&str, &str)>)) -> String {
+    if let [(severity, url)] = list[..] {
+        return format!("{repository}: new {severity} advisory. {url}");
+    }
+    let counts: Vec<_> = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNSCORED"]
+        .iter()
+        .filter_map(|wanted| {
+            let count = list.iter().filter(|(s, _)| s == wanted).count();
+            (count > 0).then(|| format!("{count} {}", wanted.to_lowercase()))
+        })
+        .collect();
+    format!(
+        "{repository}: {} new advisories ({}). https://github.com/{repository}/security/advisories",
+        list.len(),
+        counts.join(", ")
+    )
+}
+
+fn desktop(text: &str) -> Result<(), String> {
+    notify_rust::Notification::new()
+        .summary("WebSentinel")
+        // Linux shows a little HTML in notifications.
+        .body(
+            &clean_lines(text, 600)
+                .replace('&', "&amp;")
+                .replace('<', "&lt;"),
+        )
+        .show()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn clean_lines(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.into(),
+    }
+}
+
+/// HTTPS only, except to this computer. No redirects, and errors never
+/// contain the address.
+fn webhook(url: Option<&str>, format: WebhookFormat, text: &str) -> Result<(), String> {
+    let url = url.ok_or("the environment variable with the address is empty")?;
+    if !is_safe_address(url) {
+        return Err("the address must start with https://".into());
+    }
+    let (body, kind) = payload(format, text);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(20)))
+        .user_agent(concat!("websentinel/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let response = agent
+        .post(url)
+        .header("Content-Type", kind)
+        .send(body)
+        .map_err(|_| "cannot connect".to_string())?;
+    match response.status().as_u16() {
+        200..=299 => Ok(()),
+        status => Err(format!("HTTP {status}")),
+    }
+}
+
+fn is_safe_address(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // `user@evil.example` would hide the real host behind a harmless name.
+    if host.contains('@') {
+        return false;
+    }
+    let host = host.split(':').next().unwrap_or("");
+    host == "127.0.0.1" || host == "localhost"
+}
+
+fn payload(format: WebhookFormat, text: &str) -> (String, &'static str) {
+    let text = format!("WebSentinel\n{text}");
+    match format {
+        WebhookFormat::Discord => (
+            // Discord refuses more than 2000 characters, and must not ping.
+            json!({ "content": clean_lines(&text, 1900), "allowed_mentions": { "parse": [] } })
+                .to_string(),
+            "application/json",
+        ),
+        WebhookFormat::Slack => {
+            let text = text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            (
+                json!({ "text": clean_lines(&text, 3000) }).to_string(),
+                "application/json",
+            )
+        }
+        WebhookFormat::Text => (clean_lines(&text, 3500), "text/plain; charset=utf-8"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhooks_stay_encrypted_unless_local() {
+        for good in [
+            "https://discord.com/api/webhooks/1/x",
+            "http://127.0.0.1:8080/x",
+            "http://localhost/x",
+        ] {
+            assert!(is_safe_address(good), "{good}");
+        }
+        for bad in [
+            "http://example.com/",
+            "http://127.0.0.1.example.com/",
+            "http://localhost:80@example.com/",
+            "ftp://localhost/",
+            "discord.com/x",
+        ] {
+            assert!(!is_safe_address(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn chat_messages_cannot_ping_or_link() {
+        let (body, _) = payload(WebhookFormat::Discord, "@everyone");
+        assert!(body.contains(r#""parse":[]"#), "{body}");
+        let (body, _) = payload(WebhookFormat::Slack, "<!channel>");
+        assert!(!body.contains("<!"), "{body}");
+        let (body, _) = payload(WebhookFormat::Discord, &"é".repeat(5000));
+        assert!(body.chars().count() < 2000);
+    }
+}

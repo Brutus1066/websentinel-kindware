@@ -326,6 +326,10 @@ impl<'a> Checker<'a> {
             },
             unused: &site.unused,
             ended,
+            line_started: branches
+                .iter()
+                .find(|b| b.name == version.branch())
+                .and_then(|b| b.starts.as_deref()),
             has_project_list: true,
         };
         self.advisories
@@ -647,6 +651,7 @@ mod tests {
                 name: "8.2".into(),
                 latest: "8.2.36".into(),
                 supported,
+                starts: None,
                 ends: Some(ends.into()),
             };
             support(&version, Some(&branch), now).1

@@ -8,12 +8,12 @@ use std::time::Duration;
 use jiff::Timestamp;
 
 use crate::clock::Clock;
+use crate::sources::github;
 
-const ALLOWED: [&str; 10] = [
+const ALLOWED: [&str; 9] = [
     "https://services.nvd.nist.gov/",
     "https://www.cisa.gov/",
     "https://cveawg.mitre.org/",
-    "https://api.github.com/repos/php/php-src/security-advisories",
     "https://httpd.apache.org/",
     "https://nginx.org/",
     "https://www.php.net/",
@@ -69,6 +69,17 @@ pub trait Transport {
     ) -> Result<Response, FetchError>;
 }
 
+/// On GitHub only a repository's advisory list may be asked for.
+fn is_allowed(url: &str) -> bool {
+    if let Some(rest) = url.strip_prefix("https://api.github.com/repos/") {
+        let path = rest.split('?').next().unwrap_or("");
+        return path
+            .strip_suffix("/security-advisories")
+            .is_some_and(github::is_repository);
+    }
+    ALLOWED.iter().any(|prefix| url.starts_with(prefix))
+}
+
 pub struct HttpsTransport {
     agent: ureq::Agent,
 }
@@ -96,7 +107,7 @@ impl Transport for HttpsTransport {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<Response, FetchError> {
-        if !ALLOWED.iter().any(|prefix| url.starts_with(prefix)) {
+        if !is_allowed(url) {
             return Err(FetchError::Blocked);
         }
         let response = match body {

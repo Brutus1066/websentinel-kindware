@@ -3,6 +3,7 @@
 
 pub mod cve;
 pub mod epss;
+pub mod github;
 pub mod kev;
 pub mod lifecycle;
 pub mod nvd;

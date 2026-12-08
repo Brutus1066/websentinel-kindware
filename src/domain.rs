@@ -137,6 +137,8 @@ pub struct Branch {
     pub name: String,
     pub latest: String,
     pub supported: bool,
+    /// The day of its first release, when known.
+    pub starts: Option<String>,
     /// The day security fixes end or ended, when known.
     pub ends: Option<String>,
 }

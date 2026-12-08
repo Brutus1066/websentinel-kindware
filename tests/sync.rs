@@ -421,3 +421,31 @@ fn old_success_becomes_stale() {
         "stale"
     );
 }
+
+#[test]
+fn one_missing_project_does_not_hide_the_others() {
+    let notice = json!([{ "ghsa_id": "GHSA-real", "severity": "high",
+        "published_at": "2026-11-30T00:00:00Z" }]);
+    let mut world = World::new(move |url| {
+        if url.contains("/a/missing/") {
+            status(404)
+        } else if url.contains("/a/real/") {
+            ok(&notice)
+        } else {
+            ok(&json!({ "totalResults": 0, "vulnerabilities": [] }))
+        }
+    });
+    world.config.watch.repositories = vec!["a/missing".into(), "a/real".into()];
+    let report = world.sync().pop().unwrap();
+    assert_eq!(report.name, "github");
+    let Outcome::Incomplete(why) = report.outcome else {
+        panic!("a missing project must be reported");
+    };
+    assert!(why.contains("a/missing"), "{why}");
+    let saved = world
+        .store
+        .notices(&world.config.watch.repositories)
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, "GHSA-real");
+}

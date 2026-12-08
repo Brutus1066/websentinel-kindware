@@ -16,10 +16,12 @@ use sha2::{Digest, Sha256};
 use crate::clock::{days, stamp};
 use crate::domain::{Affected, Basis, Branch, Candidate, Evidence, KevEntry, Score, Technology};
 use crate::sources::epss::Likelihood;
+use crate::sources::github::Notice;
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_vendor_lists.sql"),
+    include_str!("../migrations/0003_watch.sql"),
 ];
 
 pub struct Storage {
@@ -388,9 +390,17 @@ impl Storage {
         )?;
         for b in branches {
             tx.execute(
-                "INSERT OR REPLACE INTO branches (product_key, branch, latest, supported, ends)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![product.key(), b.name, b.latest, b.supported, b.ends],
+                "INSERT OR REPLACE INTO branches
+                     (product_key, branch, latest, supported, ends, starts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    product.key(),
+                    b.name,
+                    b.latest,
+                    b.supported,
+                    b.ends,
+                    b.starts
+                ],
             )?;
         }
         tx.commit()?;
@@ -399,7 +409,7 @@ impl Storage {
 
     pub fn branches(&self, product: Technology) -> Result<Vec<Branch>> {
         let mut query = self.conn.prepare(
-            "SELECT branch, latest, supported, ends FROM branches WHERE product_key = ?1",
+            "SELECT branch, latest, supported, ends, starts FROM branches WHERE product_key = ?1",
         )?;
         let rows = query.query_map([product.key()], |r| {
             Ok(Branch {
@@ -407,8 +417,75 @@ impl Storage {
                 latest: r.get(1)?,
                 supported: r.get(2)?,
                 ends: r.get(3)?,
+                starts: r.get(4)?,
             })
         })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn replace_notices(&mut self, repository: &str, notices: &[Notice]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM notices WHERE repository = ?1", [repository])?;
+        for n in notices {
+            tx.execute(
+                "INSERT OR REPLACE INTO notices
+                     (repository, id, cve, severity, summary, published)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![repository, n.id, n.cve, n.severity, n.summary, n.published],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Newest first, for the projects asked about only.
+    pub fn notices(&self, repositories: &[String]) -> Result<Vec<Notice>> {
+        let mut query = self.conn.prepare(
+            "SELECT repository, id, cve, severity, summary, published FROM notices
+             ORDER BY published DESC, repository, id",
+        )?;
+        let rows = query.query_map([], |r| {
+            Ok(Notice {
+                repository: r.get(0)?,
+                id: r.get(1)?,
+                cve: r.get(2)?,
+                severity: r.get(3)?,
+                summary: r.get(4)?,
+                published: r.get(5)?,
+            })
+        })?;
+        let mut all = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        all.retain(|n| repositories.contains(&n.repository));
+        Ok(all)
+    }
+
+    pub fn was_sent(&self, key: &str, channel: &str) -> Result<bool> {
+        let mut query = self
+            .conn
+            .prepare_cached("SELECT 1 FROM alerts WHERE key = ?1 AND channel = ?2")?;
+        Ok(query.exists([key, channel])?)
+    }
+
+    pub fn mark_sent(&mut self, keys: &[&str], channel: &str, now: Timestamp) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for key in keys {
+            tx.execute(
+                "INSERT OR IGNORE INTO alerts (key, channel, sent_at) VALUES (?1, ?2, ?3)",
+                params![key, channel, stamp(now)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// (time, CVE, kind) of the latest changes, newest first.
+    pub fn latest_events(&self, limit: u32) -> Result<Vec<(String, String, String)>> {
+        let mut query = self.conn.prepare(
+            "SELECT e.created_at, a.canonical_id, e.kind FROM events e
+             JOIN advisories a ON a.id = e.advisory_id
+             ORDER BY e.created_at DESC, a.published_at DESC LIMIT ?1",
+        )?;
+        let rows = query.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

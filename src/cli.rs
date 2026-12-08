@@ -13,17 +13,20 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 
 use crate::check::{self, Checker};
-use crate::clock::{Clock, SystemClock, days, stamp};
+use crate::clock::{Clock, SystemClock, stamp};
 use crate::collect::{Outcome, Sync};
 use crate::config::{Config, ConfigError, DEFAULT_TOML, Site};
 use crate::demo;
 use crate::domain::Technology;
 use crate::http::{HttpsTransport, Transport};
 use crate::lockfile;
+use crate::notify;
 use crate::policy::{self, Verdict};
 use crate::report::{self, Entry, Format, Report};
+use crate::status::{SourceState, freshness, is_old, source_states};
 use crate::storage::{AdvisoryRow, Storage};
 use crate::text::clean;
+use crate::tui;
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +54,23 @@ enum Command {
     Sync,
     /// Find out which known flaws affect the versions you run
     Check(CheckArgs),
+    /// Sync and check your sites again and again, and tell you what is new
+    Watch {
+        /// Do it one time and stop, for cron or Task Scheduler
+        #[arg(long)]
+        once: bool,
+        /// Hours between rounds, instead of watch.every_hours
+        #[arg(long, value_name = "HOURS", conflicts_with = "once",
+              value_parser = clap::value_parser!(u32).range(1..=168))]
+        every: Option<u32>,
+    },
+    /// Advisories of the GitHub projects in watch.repositories
+    Github {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Browse everything in a full-screen terminal view
+    Dashboard,
     /// Check the libraries in composer.lock or package-lock.json
     ///
     /// Sends their names and versions to OSV.dev, a free public database.
@@ -210,8 +230,17 @@ fn execute(cli: &Cli) -> Result<u8> {
     let paths = Paths::find(cli.data_dir.as_deref())?;
     let mut out = std::io::stdout().lock();
     match &cli.command {
-        Command::Init | Command::Sync | Command::Doctor | Command::Packages { .. } if cli.demo => {
-            bail!("--demo only works with `check`, `advisory`, `report` and `sources`")
+        Command::Init
+        | Command::Sync
+        | Command::Watch { .. }
+        | Command::Doctor
+        | Command::Packages { .. }
+            if cli.demo =>
+        {
+            bail!(
+                "--demo only works with `check`, `dashboard`, `github`, `advisory`, \
+                 `report` and `sources`"
+            )
         }
         Command::Init => init(&paths, &mut out),
         Command::Sync => sync(&paths, &mut out),
@@ -221,6 +250,17 @@ fn execute(cli: &Cli) -> Result<u8> {
             check_sites(args, &config, &store, cli.demo, &mut out)
         }
         Command::Packages { files, json } => packages(files, *json, &paths, &mut out),
+        Command::Github { json } => {
+            let (config, store) = load(cli, &paths)?;
+            github_list(&config, &store, *json, &mut out)
+        }
+        Command::Watch { once, every } => watch(&paths, *once, *every, &mut out),
+        Command::Dashboard => {
+            let (config, store) = load(cli, &paths)?;
+            drop(out);
+            tui::run(config, store, paths, cli.demo)?;
+            Ok(0)
+        }
         Command::Advisory(AdvisoryCommand::List(args)) => {
             let (config, store) = load(cli, &paths)?;
             list(args, config, &store, cli.demo, &mut out)
@@ -247,9 +287,10 @@ fn load(cli: &Cli, paths: &Paths) -> Result<(Config, Storage)> {
     Ok((paths.config()?, Storage::open(&paths.database)?))
 }
 
-struct Paths {
-    config: PathBuf,
-    database: PathBuf,
+#[derive(Clone)]
+pub(crate) struct Paths {
+    pub config: PathBuf,
+    pub database: PathBuf,
     lock: PathBuf,
 }
 
@@ -278,7 +319,7 @@ impl Paths {
     }
 
     /// Held for as long as the returned file is open.
-    fn lock(&self) -> Result<File> {
+    pub fn lock(&self) -> Result<File> {
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -322,6 +363,15 @@ fn init(paths: &Paths, out: &mut impl Write) -> Result<u8> {
 
 fn sync(paths: &Paths, out: &mut impl Write) -> Result<u8> {
     let config = paths.config()?;
+    run_sync(&config, paths, &|step| eprintln!("  {step}..."), out)
+}
+
+pub(crate) fn run_sync(
+    config: &Config,
+    paths: &Paths,
+    progress: &dyn Fn(&str),
+    out: &mut impl Write,
+) -> Result<u8> {
     if !config.feeds().iter().any(|(_, enabled, _)| *enabled) {
         bail!("every source is turned off in {}", paths.config.display());
     }
@@ -330,13 +380,13 @@ fn sync(paths: &Paths, out: &mut impl Write) -> Result<u8> {
     }
     let _lock = paths.lock()?;
     let mut store = Storage::create_or_upgrade(&paths.database)?;
-    let key = nvd_key(&config);
+    let key = nvd_key(config);
     let sync = Sync {
-        config: &config,
+        config,
         transport: &HttpsTransport::default(),
         clock: &SystemClock,
         nvd_key: key.as_deref(),
-        progress: &|step| eprintln!("  {step}..."),
+        progress,
     };
 
     let mut code = 0;
@@ -355,29 +405,99 @@ fn sync(paths: &Paths, out: &mut impl Write) -> Result<u8> {
     Ok(code)
 }
 
+fn github_list(config: &Config, store: &Storage, json: bool, out: &mut impl Write) -> Result<u8> {
+    let notices = store.notices(&config.watch.repositories)?;
+    if json {
+        let list: Vec<_> = notices
+            .iter()
+            .map(|n| {
+                json!({
+                    "repository": n.repository, "id": n.id, "cve": n.cve,
+                    "severity": n.severity, "published": n.published,
+                    "summary": n.summary, "url": n.url(),
+                })
+            })
+            .collect();
+        writeln!(
+            out,
+            "{}",
+            json!({ "schema_version": 1, "advisories": list })
+        )?;
+    } else if config.watch.repositories.is_empty() {
+        writeln!(
+            out,
+            "No projects yet. Add them to watch.repositories in the settings file."
+        )?;
+    } else if notices.is_empty() {
+        writeln!(out, "Nothing downloaded yet. Run `websentinel sync`.")?;
+    } else {
+        for n in &notices {
+            writeln!(
+                out,
+                "{}  {:<8}  {}  {}\n            {}",
+                n.published,
+                n.severity,
+                n.repository,
+                clean(&n.summary, 90),
+                n.url()
+            )?;
+        }
+    }
+    Ok(0)
+}
+
+fn watch(paths: &Paths, once: bool, every: Option<u32>, out: &mut impl Write) -> Result<u8> {
+    loop {
+        // Read again each round, so that edits take effect without a restart.
+        let config = paths.config()?;
+        if config.sites.is_empty() && config.watch.repositories.is_empty() {
+            bail!(
+                "add [[sites]] or watch.repositories to {} first, so there is something to watch",
+                paths.config.display()
+            );
+        }
+        let hours = every.unwrap_or(config.watch.every_hours);
+        match watch_round(&config, paths, out) {
+            Ok(code) if once => return Ok(code),
+            Ok(_) => {}
+            Err(error) if once => return Err(error),
+            // A full disk or a busy database may be gone by the next round.
+            Err(error) => eprintln!("error: {error:#}"),
+        }
+        writeln!(out, "Next round in {hours} h. Press Ctrl+C to stop.\n")?;
+        out.flush()?;
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(hours) * 3600));
+    }
+}
+
+fn watch_round(config: &Config, paths: &Paths, out: &mut impl Write) -> Result<u8> {
+    let mut log = Vec::new();
+    let synced = run_sync(config, paths, &|_| {}, &mut log)?;
+    let mut store = Storage::open(&paths.database)?;
+    let https = HttpsTransport::default();
+    writeln!(out, "{}", stamp(SystemClock.now()))?;
+    let delivered = notify::round(
+        config,
+        &mut store,
+        &https,
+        &SystemClock,
+        &notify::channels(config),
+        out,
+    )?;
+    Ok(if delivered && synced == 0 { 0 } else { 3 })
+}
+
 fn nvd_key(config: &Config) -> Option<String> {
     let key = std::env::var(&config.sources.nvd.api_key_env).ok()?;
     let key = key.trim();
     (!key.is_empty()).then(|| key.to_string())
 }
 
-fn now(demo: bool) -> Timestamp {
+pub(crate) fn now(demo: bool) -> Timestamp {
     if demo {
         demo::DemoClock.now()
     } else {
         SystemClock.now()
-    }
-}
-
-/// The projects' lists go back to 2009. `check` uses all of it, but a list
-/// of news should not. What CISA says is exploited is never too old.
-fn is_old(row: &AdvisoryRow, now: Timestamp) -> bool {
-    let limit = stamp(now - days(365));
-    match &row.published {
-        _ if row.kev_added.is_some() => false,
-        Some(published) => *published < limit,
-        // Without a date, the year in the id has to do.
-        None => row.id.get(4..8) < limit.get(..4),
     }
 }
 
@@ -478,24 +598,6 @@ fn packages(files: &[PathBuf], json: bool, paths: &Paths, out: &mut impl Write) 
     Ok(if found { 4 } else { 0 })
 }
 
-/// One line when all is well, otherwise a line for each problem.
-fn freshness(sources: &[SourceState], out: &mut impl Write) -> Result<()> {
-    for source in sources.iter().filter(|s| s.is_bad()) {
-        writeln!(out, "{}", source.line())?;
-    }
-    if !sources.iter().any(SourceState::is_bad) {
-        let on = sources.iter().filter(|s| s.health != "off");
-        if let Some(oldest) = on.min_by_key(|s| s.last_success) {
-            writeln!(
-                out,
-                "All sources are up to date. Last sync: {}.",
-                oldest.age
-            )?;
-        }
-    }
-    Ok(())
-}
-
 fn list(
     args: &ListArgs,
     mut config: Config,
@@ -585,7 +687,7 @@ fn list(
     Ok(0)
 }
 
-fn show(
+pub(crate) fn show(
     id: &str,
     as_json: bool,
     config: &Config,
@@ -735,17 +837,37 @@ fn write_report(
     demo: bool,
     out: &mut impl Write,
 ) -> Result<u8> {
-    let now = now(demo);
-    let (title, since, output) = match command {
+    let (title, hours, output) = match command {
         ReportCommand::Daily { hours, output } => (
             format!("WebSentinel: changes in the last {hours} hours"),
-            Some(now - SignedDuration::from_hours((*hours).into())),
+            Some(*hours),
             output,
         ),
         ReportCommand::Export { output } => {
             ("WebSentinel: current advisories".into(), None, output)
         }
     };
+    let report = build_report(title, hours, config, store, demo)?;
+    let text = report::render(&report, output.format);
+    match &output.output {
+        Some(path) => {
+            save(path, &text, output.force)?;
+            writeln!(out, "Wrote {}", path.display())?;
+        }
+        None => out.write_all(text.as_bytes())?,
+    }
+    Ok(0)
+}
+
+pub(crate) fn build_report(
+    title: String,
+    hours: Option<u32>,
+    config: &Config,
+    store: &Storage,
+    demo: bool,
+) -> Result<Report> {
+    let now = now(demo);
+    let since = hours.map(|h| now - SignedDuration::from_hours(h.into()));
     let changed = since
         .map(|t| store.changed_since(t, config.watch.initial_backfill_days))
         .transpose()?;
@@ -796,31 +918,20 @@ fn write_report(
             .then(b.score.unwrap_or(10.1).total_cmp(&a.score.unwrap_or(10.1)))
             .then(b.published.cmp(&a.published))
     });
-    let text = report::render(
-        &Report {
-            title,
-            generated_at: stamp(now),
-            synthetic: demo,
-            sources: source_states(config, store, now)?
-                .iter()
-                .map(SourceState::line)
-                .collect(),
-            entries,
-        },
-        output.format,
-    );
-    match &output.output {
-        Some(path) => {
-            save(path, &text, output.force)?;
-            writeln!(out, "Wrote {}", path.display())?;
-        }
-        None => out.write_all(text.as_bytes())?,
-    }
-    Ok(0)
+    Ok(Report {
+        title,
+        generated_at: stamp(now),
+        synthetic: demo,
+        sources: source_states(config, store, now)?
+            .iter()
+            .map(SourceState::line)
+            .collect(),
+        entries,
+    })
 }
 
 /// Writes a whole file or nothing, and replaces one only when told to.
-fn save(path: &Path, text: &str, force: bool) -> Result<()> {
+pub(crate) fn save(path: &Path, text: &str, force: bool) -> Result<()> {
     if path.exists() && !force {
         bail!(
             "{} already exists; add --force to replace it",
@@ -857,74 +968,6 @@ fn advisory_json((row, verdict): &(AdvisoryRow, Verdict)) -> serde_json::Value {
         "published": row.published,
         "updated": row.updated,
     })
-}
-
-struct SourceState {
-    name: String,
-    health: String,
-    last_success: Option<Timestamp>,
-    age: String,
-    error: Option<String>,
-}
-
-impl SourceState {
-    fn is_bad(&self) -> bool {
-        self.health != "ok" && self.health != "off"
-    }
-
-    fn line(&self) -> String {
-        let mark = match self.health.as_str() {
-            "ok" | "off" => "",
-            _ => "WARNING ",
-        };
-        let error = match &self.error {
-            Some(error) => format!(" ({})", clean(error, 200)),
-            None => String::new(),
-        };
-        format!(
-            "{mark}{}: {}, last complete sync {}{error}",
-            self.name, self.health, self.age
-        )
-    }
-
-    fn json(&self) -> serde_json::Value {
-        json!({
-            "name": self.name,
-            "health": self.health,
-            "last_success": self.last_success.map(stamp),
-            "error": self.error,
-        })
-    }
-}
-
-fn source_states(config: &Config, store: &Storage, now: Timestamp) -> Result<Vec<SourceState>> {
-    let mut states = Vec::new();
-    for (name, enabled, stale_after) in config.feeds() {
-        let row = store.source(name)?;
-        let health = if enabled {
-            row.health_at(now, stale_after)
-        } else {
-            "off"
-        };
-        states.push(SourceState {
-            health: health.to_string(),
-            age: row.last_success.map_or("never".into(), |at| age(now, at)),
-            last_success: row.last_success,
-            name: row.name,
-            error: row.last_error,
-        });
-    }
-    Ok(states)
-}
-
-fn age(now: Timestamp, then: Timestamp) -> String {
-    let minutes = now.duration_since(then).as_mins().max(0);
-    match minutes {
-        0..=1 => "just now".into(),
-        2..=119 => format!("{minutes} minutes ago"),
-        120..=2879 => format!("{} hours ago", minutes / 60),
-        _ => format!("{} days ago", minutes / 1440),
-    }
 }
 
 fn status(

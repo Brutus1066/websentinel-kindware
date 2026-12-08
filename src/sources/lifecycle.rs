@@ -20,6 +20,7 @@ struct PhpBranch {
     latest: Option<String>,
     state: Option<String>,
     security_support_end: Option<String>,
+    initial_release: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +39,7 @@ struct Release {
     name: String,
     is_eol: bool,
     eol_from: Option<String>,
+    release_date: Option<String>,
     latest: Option<Latest>,
 }
 
@@ -52,7 +54,13 @@ pub fn parse(technology: Technology, body: &[u8]) -> Result<Vec<Branch>, String>
         all.into_iter()
             .filter_map(|b| {
                 let supported = matches!(b.state.as_deref(), Some("stable" | "security"));
-                branch(b.branch, b.latest?, supported, b.security_support_end)
+                branch(
+                    b.branch,
+                    b.latest?,
+                    supported,
+                    b.initial_release,
+                    b.security_support_end,
+                )
             })
             .collect()
     } else {
@@ -60,7 +68,15 @@ pub fn parse(technology: Technology, body: &[u8]) -> Result<Vec<Branch>, String>
         all.result
             .releases
             .into_iter()
-            .filter_map(|r| branch(r.name, r.latest?.name, !r.is_eol, r.eol_from))
+            .filter_map(|r| {
+                branch(
+                    r.name,
+                    r.latest?.name,
+                    !r.is_eol,
+                    r.release_date,
+                    r.eol_from,
+                )
+            })
             .collect()
     };
     if !branches.iter().any(|b| b.supported) {
@@ -69,18 +85,27 @@ pub fn parse(technology: Technology, body: &[u8]) -> Result<Vec<Branch>, String>
     Ok(branches)
 }
 
-fn branch(name: String, latest: String, supported: bool, ends: Option<String>) -> Option<Branch> {
+fn branch(
+    name: String,
+    latest: String,
+    supported: bool,
+    starts: Option<String>,
+    ends: Option<String>,
+) -> Option<Branch> {
     Version::parse(&name)?;
     Version::parse(&latest)?;
-    let ends = ends.and_then(|e| e.get(..10).map(String::from));
-    if let Some(date) = &ends {
-        date.parse::<jiff::civil::Date>().ok()?;
-    }
+    let date = |text: Option<String>| -> Option<Option<String>> {
+        let Some(text) = text else { return Some(None) };
+        let day = text.get(..10)?;
+        day.parse::<jiff::civil::Date>().ok()?;
+        Some(Some(day.into()))
+    };
     Some(Branch {
         name,
         latest,
         supported,
-        ends,
+        starts: date(starts)?,
+        ends: date(ends)?,
     })
 }
 

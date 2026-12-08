@@ -97,16 +97,62 @@ An advisory passes your policy when CISA lists it as exploited, its CVSS score i
 
 [![One advisory in detail](https://iili.io/oxbLLJV.png)](https://freeimage.host/i/oxbLLJV)
 
-## Run it every day
+## Be told when something changes
 
-Run `websentinel sync` and then `websentinel check` from cron or Task Scheduler, and act on the exit code:
+With your sites in the settings file, run:
+
+```sh
+websentinel watch
+```
+
+It syncs and checks every 6 hours and says only what is new: a flaw that now affects you, one that has started being exploited, a release that stopped getting fixes, or a source that has gone quiet. Messages show on screen, and in the settings file you can add:
+
+- **A desktop notification**: `desktop = true`.
+- **Discord, Slack or ntfy**: put the webhook address in an environment variable and write the variable's name as `webhook_env`. Your site names are left out unless you set `send_site_names = true`.
+
+To let your system run it, use `watch --once`. In cron:
+
+```
+0 */6 * * * /usr/local/bin/websentinel watch --once
+```
+
+In Windows Task Scheduler (use your own path):
+
+```
+schtasks /create /tn WebSentinel /sc hourly /mo 6 /tr "C:\Tools\websentinel.exe watch --once"
+```
+
+A webhook variable must be visible to whatever runs it. Cron does not read your shell profile.
+
+## Watch the projects you depend on
+
+Many projects publish their security advisories on GitHub, WordPress, Laravel and Composer among them. Name up to 10:
+
+```toml
+[watch]
+repositories = ["WordPress/wordpress-develop", "composer/composer"]
+```
+
+`websentinel github` lists their advisories, and `watch` tells you about new ones. Only the published advisory list is read, never code.
+
+## Dashboard
+
+```sh
+websentinel dashboard
+```
+
+Everything in one full-screen view: your sites, advisories with search and filters, watched projects, supported releases, source health and reports. Press `r` to sync, `?` for the keys. `websentinel --demo dashboard` tries it with made-up data.
+
+[![The dashboard](https://iili.io/oxyI4tV.png)](https://freeimage.host/i/oxyI4tV)
+
+## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Nothing that passes your policy. There may still be unclear ones to look at |
 | 1 | It failed |
 | 2 | Wrong usage or settings |
-| 3 | Data is missing or out of date |
+| 3 | Data is missing or out of date, or `watch --once` could not deliver a message |
 | 4 | `check` found flaws that pass your policy or a version that no longer gets fixes, or `packages` found any flaw |
 
 A free [NVD API key](https://nvd.nist.gov/developers/request-an-api-key) makes syncing faster. Put it in the `WEBSENTINEL_NVD_KEY` environment variable, never in the settings file.
@@ -125,9 +171,11 @@ There are no accounts and no analytics.
 | When | Who is contacted | What is sent |
 |---|---|---|
 | `sync` | nvd.nist.gov, cisa.gov, mitre.org (for cve.org), first.org, php.net, api.github.com, httpd.apache.org, nginx.org, endoflife.date | Requests for public advisories, and your NVD key to NVD if you set one |
+| `sync` with `watch.repositories` | api.github.com | The names of those projects |
 | `check` | Nobody | Nothing |
 | `check` with Debian or Ubuntu packages | osv.dev | Package name and distribution, not your version |
 | `packages` | osv.dev | Names and versions of the libraries that come from npm or Packagist. Others are skipped |
+| `watch` with a webhook | The address you gave | Product versions, flaw ids and project names. Site names only if you allow it |
 
 ## Data and licence
 

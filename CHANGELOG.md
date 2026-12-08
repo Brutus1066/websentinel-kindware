@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- `watch` syncs and checks your sites on a timer and says what is new, once. Desktop, Discord, Slack and ntfy notifications are optional.
+- `dashboard`, a full-screen terminal view of everything.
+- `github` follows the security advisories of up to 10 GitHub projects you name.
+- A PHP release line that came out after a flaw was fixed in the older lines is no longer listed as unclear for it.
+- Your 0.2 database is backed up and upgraded by the next `sync`.
+
 ## 0.2.0
 
 - `check` compares the PHP, Apache and nginx versions you run with every known flaw, and names the release to update to. It covers official releases and Debian and Ubuntu packages, for versions you type or sites in the settings file.

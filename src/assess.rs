@@ -24,6 +24,8 @@ pub struct Target<'a> {
     pub unused: &'a [String],
     /// When this release line stopped getting fixes, if it has.
     pub ended: Option<&'a str>,
+    /// The day this release line first came out.
+    pub line_started: Option<&'a str>,
     /// We hold the project's own full list of flaws.
     pub has_project_list: bool,
 }
@@ -71,6 +73,10 @@ pub fn assess(affected: &[Affected], published: Option<&str>, target: &Target) -
         if answer != Answer::Unknown {
             break;
         }
+    }
+
+    if answer == Answer::Unknown && is_newer_than_the_flaw(&statements, published, target) {
+        answer = Answer::No;
     }
 
     match answer {
@@ -141,6 +147,34 @@ pub fn rank(a: &Affected) -> u8 {
         Basis::Vendor if a.issuer == CISA_ADP => 2,
         Basis::Vendor => 1,
     }
+}
+
+/// PHP 8.4 came out after a flaw that was fixed in 8.1, 8.2 and 8.3, so it
+/// had the fix from its first day, although no record says so.
+fn is_newer_than_the_flaw(
+    statements: &[&Affected],
+    published: Option<&str>,
+    target: &Target,
+) -> bool {
+    let is_later = published
+        .and_then(|p| p.get(..10))
+        .zip(target.line_started)
+        .is_some_and(|(published, started)| started > published);
+    let line = |v: &Version| Version::parse(&v.branch());
+    let only_older_lines = |a: &&Affected| {
+        let raw = a.range.get("versions").and_then(Value::as_array);
+        let raw = raw.map(Vec::as_slice).unwrap_or_default();
+        let ends_before = |entry: &Value| {
+            Entry::read(entry).is_some_and(|e| match &e.high {
+                High::Below(end) | High::UpTo(end) | High::Within(end) => {
+                    line(end) < line(target.version)
+                }
+                _ => false,
+            })
+        };
+        !raw.is_empty() && raw.iter().all(ends_before)
+    };
+    target.product == Technology::Php && is_later && statements.iter().any(only_older_lines)
 }
 
 fn names_line(a: &Affected, line: &str) -> bool {
@@ -370,6 +404,7 @@ mod tests {
             os: None,
             unused: &[],
             ended: None,
+            line_started: None,
             has_project_list: false,
         };
         change(&mut target);
@@ -442,6 +477,31 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_line_than_the_flaw_has_the_fix() {
+        let mut a = statement(
+            "php",
+            json!({ "defaultStatus": "affected", "versions": [
+                { "version": "8.2.0", "lessThan": "8.2.20", "status": "affected" },
+                { "version": "8.3.0", "lessThan": "8.3.8", "status": "affected" }] }),
+            None,
+        );
+        a.product = Technology::Php;
+        let line = |version: &str, started| {
+            run(version, std::slice::from_ref(&a), |t| {
+                t.product = Technology::Php;
+                t.line_started = Some(started);
+            })
+        };
+        // `run` dates the flaw 2026-06-01.
+        assert_eq!(line("8.4.0", "2026-11-19"), Verdict::Clear);
+        // Out before the flaw was known, so nothing follows.
+        let early = line("8.4.0", "2025-11-19");
+        assert!(matches!(early, Verdict::Unclear(_)), "{early:?}");
+        let older = line("8.1.0", "2026-11-19");
+        assert!(matches!(older, Verdict::Unclear(_)), "{older:?}");
+    }
+
+    #[test]
     fn the_project_outranks_everyone() {
         let all = [
             statement(
@@ -486,6 +546,7 @@ mod tests {
             os: None,
             unused: &unused,
             ended: None,
+            line_started: None,
             has_project_list: false,
         };
         assert_eq!(assess(&all, None, &target), Verdict::Clear);
