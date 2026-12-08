@@ -150,7 +150,9 @@ pub fn rank(a: &Affected) -> u8 {
 }
 
 /// PHP 8.4 came out after a flaw that was fixed in 8.1, 8.2 and 8.3, so it
-/// had the fix from its first day, although no record says so.
+/// had the fix from its first day, although no record says so. This needs a
+/// stated fix in the newest line named, and no statement that could reach
+/// further.
 fn is_newer_than_the_flaw(
     statements: &[&Affected],
     published: Option<&str>,
@@ -160,21 +162,61 @@ fn is_newer_than_the_flaw(
         .and_then(|p| p.get(..10))
         .zip(target.line_started)
         .is_some_and(|(published, started)| started > published);
+    if target.product != Technology::Php || !is_later {
+        return false;
+    }
     let line = |v: &Version| Version::parse(&v.branch());
-    let only_older_lines = |a: &&Affected| {
-        let raw = a.range.get("versions").and_then(Value::as_array);
-        let raw = raw.map(Vec::as_slice).unwrap_or_default();
-        let ends_before = |entry: &Value| {
-            Entry::read(entry).is_some_and(|e| match &e.high {
-                High::Below(end) | High::UpTo(end) | High::Within(end) => {
-                    line(end) < line(target.version)
-                }
-                _ => false,
-            })
+    let own = line(target.version);
+    // The newest line with a fix, and the newest line named at all.
+    let (mut fixed, mut named) = (None, None);
+    for statement in statements {
+        let raw = statement.range.get("versions").and_then(Value::as_array);
+        for entry in raw.map(Vec::as_slice).unwrap_or_default() {
+            let end = match Entry::read(entry) {
+                Some(e) if !e.affected => continue,
+                Some(e) => match (e.high, e.low) {
+                    (High::Below(end), _) => {
+                        fixed = fixed.max(line(&end));
+                        Some(end)
+                    }
+                    (High::UpTo(end) | High::Within(end), _) => Some(end),
+                    (High::Exactly, low) => low,
+                    (High::Open, _) => None,
+                },
+                None => last_stated(entry),
+            };
+            match end.as_ref().and_then(line) {
+                Some(end) => named = named.max(Some(end)),
+                None => return false,
+            }
+        }
+    }
+    fixed.is_some() && fixed == named && named < own
+}
+
+/// The newest release in a text kept as `(stated as: ...)`: single releases,
+/// `8.3.0 - 8.3.7`, or `> 8.1.11, < 8.1.28`. Nothing for a range without an
+/// end, or for anything else.
+fn last_stated(entry: &Value) -> Option<Version> {
+    let text = entry.get("version")?.as_str()?;
+    let text = text.strip_prefix("(stated as: ")?.strip_suffix(')')?;
+    let mut parts = text.split(',').map(str::trim);
+    let mut last = None;
+    while let Some(mut part) = parts.next() {
+        if let Some(start) = part.strip_prefix('>') {
+            Version::parse(start.trim_start_matches('=').trim())?;
+            part = parts.next().filter(|end| end.starts_with('<'))?;
+        }
+        let end = match part.split_once(" - ") {
+            Some((start, end)) => {
+                Version::parse(start.trim())?;
+                end
+            }
+            None => part.trim_start_matches('<').trim_start_matches('='),
         };
-        !raw.is_empty() && raw.iter().all(ends_before)
-    };
-    target.product == Technology::Php && is_later && statements.iter().any(only_older_lines)
+        last = last.max(Some(Version::parse(end.trim())?));
+    }
+    last
 }
 
 fn names_line(a: &Affected, line: &str) -> bool {
@@ -499,6 +541,60 @@ mod tests {
         assert!(matches!(early, Verdict::Unclear(_)), "{early:?}");
         let older = line("8.1.0", "2026-11-19");
         assert!(matches!(older, Verdict::Unclear(_)), "{older:?}");
+    }
+
+    #[test]
+    fn a_newer_line_is_not_cleared_without_a_fix() {
+        let check = |versions: Value| {
+            let mut a = statement(
+                "php",
+                json!({ "defaultStatus": "affected", "versions": versions }),
+                None,
+            );
+            a.product = Technology::Php;
+            run("8.4.0", std::slice::from_ref(&a), |t| {
+                t.product = Technology::Php;
+                t.line_started = Some("2026-11-19");
+            })
+        };
+        let fixed = json!({ "version": "8.3.0", "lessThan": "8.3.8", "status": "affected" });
+        let found = json!({ "version": "(stated as: 8.3.6)", "status": "affected" });
+        assert_eq!(check(json!([fixed, found])), Verdict::Clear);
+        for doubt in [
+            // Affected so far, which is not the same as fixed.
+            json!([{ "version": "8.3.0", "lessThanOrEqual": "8.3.5", "status": "affected" }]),
+            // Fixed in 8.2, but 8.3 has no fix yet.
+            json!([
+                { "version": "8.2.0", "lessThan": "8.2.20", "status": "affected" },
+                { "version": "8.3.0", "lessThanOrEqual": "8.3.5", "status": "affected" }]),
+            // Words that nobody could turn into a range.
+            json!([fixed, { "version": "(stated as: >= 8.3, maybe later)", "status": "affected" }]),
+        ] {
+            let got = check(doubt.clone());
+            assert!(!matches!(got, Verdict::Clear), "{doubt} gave {got:?}");
+        }
+    }
+
+    #[test]
+    fn stated_ranges_need_an_end() {
+        let last = |text: &str| last_stated(&json!({ "version": format!("(stated as: {text})") }));
+        for (text, end) in [
+            ("8.3.6", "8.3.6"),
+            ("> 8.1.11, < 8.1.28", "8.1.28"),
+            ("7.3.27 - 7.3.33, 8.3.0 - 8.3.7", "8.3.7"),
+        ] {
+            assert_eq!(last(text), Version::parse(end), "{text}");
+        }
+        for text in [
+            ">= 8.3",
+            "> 8.1.11, 8.2.0",
+            "8.3.0 -",
+            "8.3 and later",
+            "",
+            "< 8.2.1, >= 8.3",
+        ] {
+            assert_eq!(last(text), None, "{text}");
+        }
     }
 
     #[test]

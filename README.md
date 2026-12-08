@@ -22,10 +22,10 @@ The Windows file is not signed, so Windows may warn about it. `SHA256SUMS.txt` h
 gh attestation verify FILE --repo Brutus1066/websentinel-kindware
 ```
 
-Or build it yourself with [Rust](https://rustup.rs) 1.89 or newer:
+Or install it from [crates.io](https://crates.io/crates/websentinel) with [Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh
-cargo install --git https://github.com/Brutus1066/websentinel-kindware --locked
+cargo install websentinel --locked
 ```
 
 ## Start
@@ -152,7 +152,7 @@ Everything in one full-screen view: your sites, advisories with search and filte
 | 0 | Nothing that passes your policy. There may still be unclear ones to look at |
 | 1 | It failed |
 | 2 | Wrong usage or settings |
-| 3 | Data is missing or out of date, or `watch --once` could not deliver a message |
+| 3 | Data is missing or out of date, or `watch --once` could not check a site or deliver a message |
 | 4 | `check` found flaws that pass your policy or a version that no longer gets fixes, or `packages` found any flaw |
 
 A free [NVD API key](https://nvd.nist.gov/developers/request-an-api-key) makes syncing faster. Put it in the `WEBSENTINEL_NVD_KEY` environment variable, never in the settings file.

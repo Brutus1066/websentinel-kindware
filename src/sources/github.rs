@@ -5,9 +5,12 @@ use serde::Deserialize;
 
 use crate::text::clean;
 
-/// The newest ones. Older advisories are no longer news.
+/// The last ones published. GitHub's own order is by the day the draft was
+/// started, which can be months earlier.
 pub fn url(repository: &str) -> String {
-    format!("https://api.github.com/repos/{repository}/security-advisories?per_page=30")
+    format!(
+        "https://api.github.com/repos/{repository}/security-advisories?per_page=100&sort=published"
+    )
 }
 
 /// `owner/name`, in the characters GitHub allows, so it cannot change which

@@ -20,6 +20,8 @@ use crate::text::clean;
 
 /// Ids named in one line before the rest are only counted.
 const NAMED: usize = 3;
+/// Bytes in one chat message. Discord's limit is the lowest, at 2000.
+const MESSAGE: usize = 1900;
 
 pub enum Channel {
     Screen,
@@ -81,6 +83,8 @@ enum Kind {
         update: Option<String>,
     },
     Unsupported(String),
+    /// The site could not be checked, so silence would prove nothing.
+    Unchecked,
     Problem,
     /// An advisory of a watched GitHub project.
     Project {
@@ -90,7 +94,7 @@ enum Kind {
 }
 
 /// Checks every site and tells each channel what it has not heard yet.
-/// Returns whether every message got through.
+/// Returns whether every site was checked and every message got through.
 pub fn round(
     config: &Config,
     store: &mut Storage,
@@ -100,7 +104,7 @@ pub fn round(
     out: &mut impl Write,
 ) -> Result<bool> {
     let news = collect(config, store, transport, clock, out)?;
-    let mut delivered = true;
+    let mut complete = !news.iter().any(|n| n.kind == Kind::Unchecked);
     for channel in channels {
         let mut fresh = Vec::new();
         for item in &news {
@@ -116,19 +120,15 @@ pub fn round(
         }
         let result = match channel {
             Channel::Screen => {
-                writeln!(out, "{}", message(config, &fresh, true))?;
+                writeln!(out, "{}", lines(config, &fresh, true).join("\n"))?;
                 Ok(())
             }
-            Channel::Desktop => desktop(&message(config, &fresh, true)),
+            Channel::Desktop => desktop(&lines(config, &fresh, true)),
             Channel::Webhook {
                 url,
                 format,
                 site_names,
-            } => webhook(
-                url.as_deref(),
-                *format,
-                &message(config, &fresh, *site_names),
-            ),
+            } => webhook(url.as_deref(), *format, &lines(config, &fresh, *site_names)),
         };
         match result {
             Ok(()) => {
@@ -136,7 +136,7 @@ pub fn round(
                 store.mark_sent(&keys, channel.name(), clock.now())?;
             }
             Err(why) => {
-                delivered = false;
+                complete = false;
                 writeln!(
                     out,
                     "WARNING {}: not delivered, will try again ({why})",
@@ -145,7 +145,7 @@ pub fn round(
             }
         }
     }
-    Ok(delivered)
+    Ok(complete)
 }
 
 fn collect(
@@ -194,11 +194,19 @@ fn collect(
                     site_news(&site.name, index + 1, checked, &mut news);
                 }
             }
-            Err(error) => writeln!(
-                out,
-                "WARNING cannot check {}: {error:#}",
-                clean(&site.name, 80)
-            )?,
+            Err(error) => {
+                let name = clean(&site.name, 80);
+                let error = clean(&format!("{error:#}"), 300);
+                writeln!(out, "WARNING cannot check {name}: {error}")?;
+                // Said again each day for as long as it lasts.
+                let today = &clock.now().to_string()[..10];
+                news.push(News {
+                    key: format!("unchecked|{}|{today}", site.name),
+                    site: Some(index + 1),
+                    subject: String::new(),
+                    kind: Kind::Unchecked,
+                });
+            }
         }
     }
     Ok(news)
@@ -239,17 +247,20 @@ fn site_news(site: &str, number: usize, checked: &Checked, news: &mut Vec<News>)
     }
 }
 
-/// A few lines, built only from ids, versions and your own site names, so a
-/// source's prose never reaches a chat window.
-fn message(config: &Config, news: &[&News], site_names: bool) -> String {
+/// One line per subject, what is being exploited first. Built only from ids,
+/// versions and your own site names, so a source's prose never reaches a chat
+/// window.
+fn lines(config: &Config, news: &[&News], site_names: bool) -> Vec<String> {
     #[derive(Default)]
     struct Group<'a> {
         flaws: Vec<&'a str>,
         exploited: Vec<&'a str>,
         unsupported: Option<&'a str>,
         update: Option<&'a str>,
+        unchecked: bool,
     }
     let mut groups: BTreeMap<(usize, &str), Group> = BTreeMap::new();
+    let mut urgent = Vec::new();
     let mut lines = Vec::new();
     // Per GitHub project: the (severity, address) of each new advisory.
     let mut projects: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
@@ -275,6 +286,7 @@ fn message(config: &Config, news: &[&News], site_names: bool) -> String {
                 group.update = update.as_deref();
             }
             Kind::Unsupported(note) => group.unsupported = Some(note),
+            Kind::Unchecked => group.unchecked = true,
             Kind::Problem | Kind::Project { .. } => {}
         }
     }
@@ -290,6 +302,11 @@ fn message(config: &Config, news: &[&News], site_names: bool) -> String {
             Some(s) if site_names => clean(&s.name, 60),
             _ => format!("site {site}"),
         };
+        if group.unchecked {
+            lines.push(format!("Warning: {name} could not be checked"));
+            continue;
+        }
+        let is_urgent = !group.exploited.is_empty();
         let mut parts = Vec::new();
         if !group.exploited.is_empty() {
             parts.push(format!("BEING EXPLOITED: {}", named(&group.exploited)));
@@ -305,10 +322,16 @@ fn message(config: &Config, news: &[&News], site_names: bool) -> String {
         }
         parts.extend(group.unsupported.map(String::from));
         parts.extend(group.update.map(String::from));
-        lines.push(format!("{name}, {subject}. {}", parts.join(". ")));
+        let line = format!("{name}, {subject}. {}", parts.join(". "));
+        if is_urgent {
+            urgent.push(line);
+        } else {
+            lines.push(line);
+        }
     }
     lines.extend(projects.into_iter().map(project_line));
-    lines.join("\n")
+    urgent.extend(lines);
+    urgent
 }
 
 /// One line per project, however many it published.
@@ -330,35 +353,47 @@ fn project_line((repository, list): (&str, Vec<(&str, &str)>)) -> String {
     )
 }
 
-fn desktop(text: &str) -> Result<(), String> {
+/// Only a few lines fit in a notification, so the rest are counted.
+fn desktop(lines: &[String]) -> Result<(), String> {
+    let mut text = lines[..lines.len().min(NAMED)].join("\n");
+    if lines.len() > NAMED {
+        text += &format!("\n+ {} more in the dashboard", lines.len() - NAMED);
+    }
+    // Linux shows a little HTML in notifications.
+    if cfg!(not(windows)) {
+        text = text.replace('&', "&amp;").replace('<', "&lt;");
+    }
     notify_rust::Notification::new()
         .summary("WebSentinel")
-        // Linux shows a little HTML in notifications.
-        .body(
-            &clean_lines(text, 600)
-                .replace('&', "&amp;")
-                .replace('<', "&lt;"),
-        )
+        .body(&text)
         .show()
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
-fn clean_lines(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.into(),
+/// Splits at line ends into messages of at most `max` bytes, so that nothing
+/// is cut off and then taken for delivered.
+fn split(lines: &[String], max: usize) -> Vec<String> {
+    let mut messages: Vec<String> = Vec::new();
+    for line in lines {
+        match messages.last_mut() {
+            Some(last) if last.len() + 1 + line.len() <= max => {
+                last.push('\n');
+                last.push_str(line);
+            }
+            _ => messages.push(line.clone()),
+        }
     }
+    messages
 }
 
 /// HTTPS only, except to this computer. No redirects, and errors never
 /// contain the address.
-fn webhook(url: Option<&str>, format: WebhookFormat, text: &str) -> Result<(), String> {
+fn webhook(url: Option<&str>, format: WebhookFormat, lines: &[String]) -> Result<(), String> {
     let url = url.ok_or("the environment variable with the address is empty")?;
     if !is_safe_address(url) {
         return Err("the address must start with https://".into());
     }
-    let (body, kind) = payload(format, text);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
@@ -366,15 +401,23 @@ fn webhook(url: Option<&str>, format: WebhookFormat, text: &str) -> Result<(), S
         .user_agent(concat!("websentinel/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
-    let response = agent
-        .post(url)
-        .header("Content-Type", kind)
-        .send(body)
-        .map_err(|_| "cannot connect".to_string())?;
-    match response.status().as_u16() {
-        200..=299 => Ok(()),
-        status => Err(format!("HTTP {status}")),
+    for (index, text) in split(lines, MESSAGE).iter().enumerate() {
+        if index > 0 {
+            // Chat services refuse messages that come too fast.
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let (body, kind) = payload(format, text);
+        let response = agent
+            .post(url)
+            .header("Content-Type", kind)
+            .send(body)
+            .map_err(|_| "cannot connect".to_string())?;
+        match response.status().as_u16() {
+            200..=299 => {}
+            status => return Err(format!("HTTP {status}")),
+        }
     }
+    Ok(())
 }
 
 fn is_safe_address(url: &str) -> bool {
@@ -397,9 +440,8 @@ fn payload(format: WebhookFormat, text: &str) -> (String, &'static str) {
     let text = format!("WebSentinel\n{text}");
     match format {
         WebhookFormat::Discord => (
-            // Discord refuses more than 2000 characters, and must not ping.
-            json!({ "content": clean_lines(&text, 1900), "allowed_mentions": { "parse": [] } })
-                .to_string(),
+            // Whatever the text says, it must not ping anyone.
+            json!({ "content": text, "allowed_mentions": { "parse": [] } }).to_string(),
             "application/json",
         ),
         WebhookFormat::Slack => {
@@ -407,12 +449,9 @@ fn payload(format: WebhookFormat, text: &str) -> (String, &'static str) {
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
-            (
-                json!({ "text": clean_lines(&text, 3000) }).to_string(),
-                "application/json",
-            )
+            (json!({ "text": text }).to_string(), "application/json")
         }
-        WebhookFormat::Text => (clean_lines(&text, 3500), "text/plain; charset=utf-8"),
+        WebhookFormat::Text => (text, "text/plain; charset=utf-8"),
     }
 }
 
@@ -446,7 +485,14 @@ mod tests {
         assert!(body.contains(r#""parse":[]"#), "{body}");
         let (body, _) = payload(WebhookFormat::Slack, "<!channel>");
         assert!(!body.contains("<!"), "{body}");
-        let (body, _) = payload(WebhookFormat::Discord, &"é".repeat(5000));
-        assert!(body.chars().count() < 2000);
+    }
+
+    #[test]
+    fn long_news_is_split_and_never_cut() {
+        let lines: Vec<_> = (0..200).map(|n| format!("site {n}, é: a flaw")).collect();
+        let messages = split(&lines, MESSAGE);
+        assert!(messages.len() > 1);
+        assert!(messages.iter().all(|m| m.len() <= MESSAGE));
+        assert_eq!(messages.join("\n"), lines.join("\n"));
     }
 }

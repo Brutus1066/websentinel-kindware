@@ -472,11 +472,18 @@ fn watch(paths: &Paths, once: bool, every: Option<u32>, out: &mut impl Write) ->
 
 fn watch_round(config: &Config, paths: &Paths, out: &mut impl Write) -> Result<u8> {
     let mut log = Vec::new();
-    let synced = run_sync(config, paths, &|_| {}, &mut log)?;
+    // What is already here is still worth checking when a sync fails.
+    let synced = run_sync(config, paths, &|_| {}, &mut log).unwrap_or_else(|error| {
+        eprintln!("error: cannot sync: {error:#}");
+        3
+    });
     let mut store = Storage::open(&paths.database)?;
     let https = HttpsTransport::default();
     writeln!(out, "{}", stamp(SystemClock.now()))?;
-    let delivered = notify::round(
+    if synced != 0 {
+        out.write_all(&log)?;
+    }
+    let complete = notify::round(
         config,
         &mut store,
         &https,
@@ -484,7 +491,7 @@ fn watch_round(config: &Config, paths: &Paths, out: &mut impl Write) -> Result<u
         &notify::channels(config),
         out,
     )?;
-    Ok(if delivered && synced == 0 { 0 } else { 3 })
+    Ok(if complete && synced == 0 { 0 } else { 3 })
 }
 
 fn nvd_key(config: &Config) -> Option<String> {

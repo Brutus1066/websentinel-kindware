@@ -578,7 +578,7 @@ impl App {
                     Span::raw(clean(&site.name, 30)),
                     Span::raw(""),
                     Span::styled("NOT CHECKED", orange()),
-                    Span::raw(error.to_string()),
+                    Span::raw(clean(error, 200)),
                 ]),
             });
         let widths = [

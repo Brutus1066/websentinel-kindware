@@ -189,6 +189,23 @@ fn old_data_is_reported_rather_than_silence() {
     assert!(out.contains("is out of date"), "{out}");
 }
 
+#[test]
+fn a_site_that_cannot_be_checked_is_news() {
+    let mut config = config();
+    config.sites[0].php = Some("not a version".into());
+    let mut store = demo::storage().unwrap();
+    let (complete, out) = round(&config, &mut store, &[Channel::Screen]);
+    assert!(!complete);
+    assert!(
+        out.contains("Warning: demo shop could not be checked"),
+        "{out}"
+    );
+    // Once a day is enough, but the round still counts as incomplete.
+    let (complete, out) = round(&config, &mut store, &[Channel::Screen]);
+    assert!(!complete);
+    assert!(out.contains("Nothing new."), "{out}");
+}
+
 /// Shows a real notification, so it only runs when asked for:
 /// `cargo test --test watch -- --ignored`
 #[test]
