@@ -38,7 +38,9 @@ $ProgressPreference = 'SilentlyContinue'
         $line = $sums | Where-Object { $_ -match "\s\*?$([regex]::Escape($file))\s*$" }
         if (-not $line) { throw "SHA256SUMS.txt does not list $file" }
         $expected = ($line -split '\s+')[0].ToLower()
-        $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+        # Not Get-FileHash: Windows PowerShell started from PowerShell 7 does not find it.
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $actual = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($zip))).Replace('-', '').ToLower()
         if ($actual -ne $expected) { throw "The download is damaged: its SHA-256 does not match." }
 
         Expand-Archive $zip -DestinationPath $temp
