@@ -9,10 +9,12 @@ if [ "${1:-}" != inside ]; then
   program=$(realpath "$1")
   here=$(realpath "$0")
   data=$(mktemp -d)
+  failed=
   run() {
     echo "== $1"
     docker run --rm -v "$program:/usr/local/lib/websentinel:ro" -v "$here:/test.sh:ro" \
-      -v "$data:/data" "$1" sh -c "$2 >/log 2>&1 || { cat /log; exit 1; }; sh /test.sh inside $3"
+      -v "$data:/data" "$1" sh -c "$2 >/log 2>&1 || { cat /log; exit 1; }; sh /test.sh inside $3" ||
+      failed="$failed $1"
   }
   run debian:13 "apt-get update && apt-get install -y nginx apache2 php-cli" "Debian:13 nginx apache2 php"
   run ubuntu:24.04 "apt-get update && apt-get install -y nginx apache2 php-cli" "Ubuntu nginx apache2 php"
@@ -23,6 +25,7 @@ if [ "${1:-}" != inside ]; then
   run nginx:1.30-alpine "true" "release nginx"
   run httpd:2.4 "true" "release httpd"
   run php:8.4-fpm "true" "release php"
+  [ -z "$failed" ] || { echo "FAILED:$failed"; exit 1; }
   exit
 fi
 

@@ -213,8 +213,11 @@ fn dpkg(status: &str) -> Vec<Package> {
             Some((source, version)) => (source, version.trim_end_matches(')')),
             None => (field("Source").unwrap_or(name), own),
         };
-        // `apache2` holds only the settings, `php8.4` nothing at all.
-        let is_empty = name == "apache2" || (name.starts_with("php") && !name.contains('-'));
+        // `apache2` holds only the settings, `php8.4` nothing at all. `php-cli` 2:8.4+96
+        // only asks for `php8.4-cli`.
+        let is_empty = name == "apache2"
+            || source == "php-defaults"
+            || (name.starts_with("php") && !name.contains('-'));
         if is_empty {
             continue;
         }
@@ -598,12 +601,8 @@ mod tests {
             dpkg_entry("php8.4-cli", "php8.4", "8.4.29-1~deb13u1", ok),
             dpkg_entry("php8.4-fpm", "php8.4", "8.4.29-1~deb13u1", ok),
             dpkg_entry("php8.4-mysql", "php8.4", "8.4.29-1~deb13u1", ok),
-            dpkg_entry(
-                "php-cli",
-                "php-defaults (96)",
-                "2:8.4+96",
-                "deinstall ok config-files",
-            ),
+            dpkg_entry("php-cli", "php-defaults (96)", "2:8.4+96", ok),
+            dpkg_entry("libapache2-mod-php", "php-defaults (96)", "2:8.4+96", ok),
             dpkg_entry(
                 "php8.3-fpm",
                 "php8.3",
