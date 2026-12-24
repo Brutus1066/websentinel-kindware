@@ -1,27 +1,30 @@
-//! Command line. Exit codes: 0 success, 1 failure, 2 invalid usage or
-//! configuration, 3 incomplete or outdated data, 4 known flaws found or
-//! a version that no longer gets fixes.
+//! Command line. Exit codes, as in every Kindware tool: 0 nothing found,
+//! 1 something found, 2 it could not be checked.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use jiff::{SignedDuration, Timestamp};
+use kindware_core::exit;
 use serde_json::json;
 
-use crate::check::{self, Checker};
+use crate::check::{self, Checked, Checker, Subject};
 use crate::clock::{Clock, SystemClock, stamp};
 use crate::collect::{Outcome, Sync};
-use crate::config::{Config, ConfigError, DEFAULT_TOML, Site};
+use crate::config::{Config, DEFAULT_TOML, Site};
 use crate::demo;
+use crate::detect;
 use crate::domain::Technology;
-use crate::http::{HttpsTransport, Transport};
+use crate::http::{HttpsTransport, Offline, Remember, Transport};
 use crate::lockfile;
-use crate::notify;
+use crate::notify::{self, Target};
 use crate::policy::{self, Verdict};
+use crate::prepare;
+use crate::reading;
 use crate::report::{self, Entry, Format, Report};
 use crate::status::{SourceState, freshness, is_old, source_states};
 use crate::storage::{AdvisoryRow, Storage};
@@ -33,6 +36,8 @@ use crate::tui;
     name = "websentinel",
     version,
     about = "Shows which known flaws affect the PHP, Apache and nginx versions you run.",
+    long_about = "Shows which known flaws affect the PHP, Apache and nginx versions you run.\n\n\
+                  Without a command it finds the ones on this computer and checks them.",
     after_help = "WebSentinel by LAZYFROG | kindware.dev"
 )]
 struct Cli {
@@ -43,18 +48,18 @@ struct Cli {
     #[arg(long, global = true)]
     demo: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create the configuration and database, or upgrade the database
+    /// Create a settings file to edit. Everything works without one
     Init,
-    /// Download new and changed advisories
+    /// Download everything, for `advisory`, `report` and `dashboard`
     Sync,
     /// Find out which known flaws affect the versions you run
     Check(CheckArgs),
-    /// Sync and check your sites again and again, and tell you what is new
+    /// Check this computer and your sites again and again, and tell you what is new
     Watch {
         /// Do it one time and stop, for cron or Task Scheduler
         #[arg(long)]
@@ -94,21 +99,21 @@ enum Command {
     Doctor,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct CheckArgs {
-    /// Such as php=8.4.28 nginx=1.30.8. Leave out to check the sites in your
-    /// configuration
-    #[arg(value_name = "PRODUCT=VERSION", value_parser = product_version)]
-    versions: Vec<(Technology, String)>,
-    /// For packages from Debian or Ubuntu, such as debian-13. Asks OSV.dev
-    /// about the package, without sending your version
+    /// Such as php=8.4.28 or nginx/1.30.8, or what `php -v` prints. Leave
+    /// out to check this computer and the sites in your settings
+    #[arg(value_name = "VERSION")]
+    versions: Vec<String>,
+    /// For packages of a Linux distribution, such as debian-13, ubuntu-24.04,
+    /// alpine-3.22, almalinux-9, rocky-9 or rhel-9
     #[arg(long, requires = "versions")]
     distribution: Option<String>,
     /// linux or windows, to leave out flaws of the other
     #[arg(long, requires = "versions")]
     os: Option<String>,
     /// A module or extension you have turned off, such as ext-soap
-    #[arg(long, requires = "versions", value_name = "PART")]
+    #[arg(long, value_name = "PART")]
     unused: Vec<String>,
     /// Also show flaws below your threshold
     #[arg(long)]
@@ -116,11 +121,12 @@ struct CheckArgs {
     /// Machine-readable output
     #[arg(long)]
     json: bool,
-}
-
-fn product_version(text: &str) -> Result<(Technology, String), String> {
-    let (product, version) = text.split_once('=').ok_or("write it like php=8.4.28")?;
-    Ok((technology(product)?, version.to_string()))
+    /// One finding per line as JSON, the same for all Kindware tools
+    #[arg(long, conflicts_with = "json")]
+    jsonl: bool,
+    /// Use only what was downloaded before
+    #[arg(long)]
+    offline: bool,
 }
 
 #[derive(Subcommand)]
@@ -221,15 +227,17 @@ pub fn run() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             eprintln!("error: {error:#}");
-            ExitCode::from(if error.is::<ConfigError>() { 2 } else { 1 })
+            exit::could_not_run()
         }
     }
 }
 
 fn execute(cli: &Cli) -> Result<u8> {
     let paths = Paths::find(cli.data_dir.as_deref())?;
-    let mut out = std::io::stdout().lock();
-    match &cli.command {
+    // Drops the colours when this goes into a file or a pipe.
+    let mut out = anstream::stdout().lock();
+    let default = Command::Check(CheckArgs::default());
+    match cli.command.as_ref().unwrap_or(&default) {
         Command::Init
         | Command::Sync
         | Command::Watch { .. }
@@ -245,10 +253,7 @@ fn execute(cli: &Cli) -> Result<u8> {
         Command::Init => init(&paths, &mut out),
         Command::Sync => sync(&paths, &mut out),
         Command::Doctor => doctor(&paths, &mut out),
-        Command::Check(args) => {
-            let (config, store) = load(cli, &paths)?;
-            check_sites(args, &config, &store, cli.demo, &mut out)
-        }
+        Command::Check(args) => check(args, cli.demo, &paths, &mut out),
         Command::Packages { files, json } => packages(files, *json, &paths, &mut out),
         Command::Github { json } => {
             let (config, store) = load(cli, &paths)?;
@@ -284,7 +289,40 @@ fn load(cli: &Cli, paths: &Paths) -> Result<(Config, Storage)> {
     if cli.demo {
         return Ok((Config::default(), demo::storage()?));
     }
-    Ok((paths.config()?, Storage::open(&paths.database)?))
+    let config = paths.config()?;
+    let store = paths.database()?;
+    let mut feeds = config.feeds().into_iter();
+    if !feeds.any(|(name, _, _)| matches!(store.source(name), Ok(s) if s.last_attempt.is_some())) {
+        bail!("nothing downloaded yet; run `websentinel sync` first");
+    }
+    Ok((config, store))
+}
+
+/// What `check`, `watch` and the dashboard look at: your sites, and this
+/// computer if anything is installed on it.
+pub(crate) fn targets(config: &Config, demo: bool) -> Vec<Target> {
+    let mut all = sites(config, demo);
+    if !demo && config.watch.this_computer {
+        let subject = this_computer(config, &[]);
+        if !subject.is_empty() {
+            all.insert(0, (subject.name.clone(), Ok(subject)));
+        }
+    }
+    all
+}
+
+fn sites(config: &Config, demo: bool) -> Vec<Target> {
+    let demo_site = [demo::site()];
+    let sites = if demo { &demo_site[..] } else { &config.sites };
+    let named = |site: &Site| (site.name.clone(), Subject::from_site(site));
+    sites.iter().map(named).collect()
+}
+
+fn this_computer(config: &Config, unused: &[String]) -> Subject {
+    let watched = config.watch.technologies();
+    let mut found = detect::this_computer();
+    found.retain(|f| watched.contains(&f.product));
+    Subject::this_computer(&found, unused)
 }
 
 #[derive(Clone)]
@@ -313,9 +351,28 @@ impl Paths {
 
     fn config(&self) -> Result<Config> {
         if !self.config.exists() {
-            bail!("not set up yet; run `websentinel init` first");
+            return Ok(Config::default());
         }
         Ok(Config::load(&self.config)?)
+    }
+
+    fn create_folders(&self) -> Result<()> {
+        for path in [&self.config, &self.database] {
+            let folder = path.parent().context("invalid data folder")?;
+            std::fs::create_dir_all(folder)
+                .with_context(|| format!("cannot create {}", folder.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Opens the database, after creating or upgrading it if needed.
+    fn database(&self) -> Result<Storage> {
+        if let Ok(store) = Storage::open(&self.database) {
+            return Ok(store);
+        }
+        self.create_folders()?;
+        let _lock = self.lock()?;
+        Storage::create_or_upgrade(&self.database)
     }
 
     /// Held for as long as the returned file is open.
@@ -328,18 +385,16 @@ impl Paths {
             .with_context(|| format!("cannot open {}", self.lock.display()))?;
         match file.try_lock() {
             Ok(()) => Ok(file),
-            Err(TryLockError::WouldBlock) => bail!("another WebSentinel is already syncing"),
+            Err(TryLockError::WouldBlock) => {
+                bail!("another WebSentinel is downloading right now; try again in a minute")
+            }
             Err(TryLockError::Error(error)) => Err(error).context("cannot lock the data folder"),
         }
     }
 }
 
 fn init(paths: &Paths, out: &mut impl Write) -> Result<u8> {
-    for path in [&paths.config, &paths.database] {
-        let folder = path.parent().context("invalid data folder")?;
-        std::fs::create_dir_all(folder)
-            .with_context(|| format!("cannot create {}", folder.display()))?;
-    }
+    paths.create_folders()?;
     let mut new_file = OpenOptions::new();
     match new_file.write(true).create_new(true).open(&paths.config) {
         Ok(mut file) => {
@@ -357,7 +412,7 @@ fn init(paths: &Paths, out: &mut impl Write) -> Result<u8> {
     let _lock = paths.lock()?;
     Storage::create_or_upgrade(&paths.database)?;
     writeln!(out, "Database  {}", paths.database.display())?;
-    writeln!(out, "\nReady. Next: websentinel sync")?;
+    writeln!(out, "\nReady. Next: websentinel")?;
     Ok(0)
 }
 
@@ -375,9 +430,7 @@ pub(crate) fn run_sync(
     if !config.feeds().iter().any(|(_, enabled, _)| *enabled) {
         bail!("every source is turned off in {}", paths.config.display());
     }
-    if !paths.database.exists() {
-        bail!("not set up yet; run `websentinel init` first");
-    }
+    paths.create_folders()?;
     let _lock = paths.lock()?;
     let mut store = Storage::create_or_upgrade(&paths.database)?;
     let key = nvd_key(config);
@@ -387,6 +440,7 @@ pub(crate) fn run_sync(
         clock: &SystemClock,
         nvd_key: key.as_deref(),
         progress,
+        urgent: false,
     };
 
     let mut code = 0;
@@ -399,7 +453,7 @@ pub(crate) fn run_sync(
         )?;
         if let Outcome::Incomplete(why) = report.outcome {
             writeln!(out, "           INCOMPLETE: {why}")?;
-            code = 3;
+            code = exit::COULD_NOT_RUN;
         }
     }
     Ok(code)
@@ -450,9 +504,10 @@ fn watch(paths: &Paths, once: bool, every: Option<u32>, out: &mut impl Write) ->
     loop {
         // Read again each round, so that edits take effect without a restart.
         let config = paths.config()?;
-        if config.sites.is_empty() && config.watch.repositories.is_empty() {
+        if targets(&config, false).is_empty() && config.watch.repositories.is_empty() {
             bail!(
-                "add [[sites]] or watch.repositories to {} first, so there is something to watch",
+                "no PHP, Apache or nginx found on this computer. To watch others, run \
+                 `websentinel init` and add [[sites]] or watch.repositories to {}",
                 paths.config.display()
             );
         }
@@ -475,9 +530,9 @@ fn watch_round(config: &Config, paths: &Paths, out: &mut impl Write) -> Result<u
     // What is already here is still worth checking when a sync fails.
     let synced = run_sync(config, paths, &|_| {}, &mut log).unwrap_or_else(|error| {
         eprintln!("error: cannot sync: {error:#}");
-        3
+        exit::COULD_NOT_RUN
     });
-    let mut store = Storage::open(&paths.database)?;
+    let mut store = paths.database()?;
     let https = HttpsTransport::default();
     writeln!(out, "{}", stamp(SystemClock.now()))?;
     if synced != 0 {
@@ -485,13 +540,17 @@ fn watch_round(config: &Config, paths: &Paths, out: &mut impl Write) -> Result<u
     }
     let complete = notify::round(
         config,
+        &targets(config, false),
         &mut store,
         &https,
         &SystemClock,
         &notify::channels(config),
         out,
     )?;
-    Ok(if complete && synced == 0 { 0 } else { 3 })
+    Ok(match complete && synced == 0 {
+        true => exit::CLEAN,
+        false => exit::COULD_NOT_RUN,
+    })
 }
 
 fn nvd_key(config: &Config) -> Option<String> {
@@ -508,90 +567,156 @@ pub(crate) fn now(demo: bool) -> Timestamp {
     }
 }
 
-fn check_sites(
-    args: &CheckArgs,
-    config: &Config,
-    store: &Storage,
-    demo: bool,
-    out: &mut impl Write,
-) -> Result<u8> {
-    let sites = if !args.versions.is_empty() {
-        let mut site = Site {
-            os: args.os.clone(),
-            distribution: args.distribution.clone(),
-            unused: args.unused.clone(),
-            ..Site::default()
-        };
-        for (product, version) in &args.versions {
-            if !config.watch.technologies().contains(product) {
-                bail!("{} is not in watch.technologies", product.key());
-            }
-            if site.set(*product, version.clone()).is_some() {
-                bail!("{} is given twice", product.key());
+/// The versions typed on the command line.
+fn typed(args: &CheckArgs, config: &Config) -> Result<Site> {
+    let mut site = Site {
+        os: args.os.clone(),
+        distribution: args.distribution.clone(),
+        unused: args.unused.clone(),
+        ..Site::default()
+    };
+    for (product, version) in reading::arguments(&args.versions).map_err(anyhow::Error::msg)? {
+        if !config.watch.technologies().contains(&product) {
+            bail!("{} is not in watch.technologies", product.key());
+        }
+        if site.set(product, version).is_some() {
+            bail!("{} is given twice", product.key());
+        }
+    }
+    Ok(site)
+}
+
+fn check(args: &CheckArgs, demo: bool, paths: &Paths, out: &mut impl Write) -> Result<u8> {
+    let config = if demo {
+        Config::default()
+    } else {
+        paths.config()?
+    };
+    let mut subjects = Vec::new();
+    if !args.versions.is_empty() {
+        let site = typed(args, &config)?;
+        subjects.push(Subject::from_site(&site).map_err(anyhow::Error::msg)?);
+    } else {
+        if !demo && config.watch.this_computer {
+            let here = this_computer(&config, &args.unused);
+            if !here.is_empty() || !here.unreadable.is_empty() {
+                subjects.push(here);
             }
         }
-        vec![site]
-    } else if demo {
-        vec![demo::site()]
-    } else {
-        config.sites.clone()
-    };
-    if sites.is_empty() {
+        for (name, subject) in sites(&config, demo) {
+            let subject = subject.map_err(|e| anyhow::anyhow!("{}: {e}", clean(&name, 80)))?;
+            subjects.push(subject);
+        }
+    }
+    if subjects.is_empty() {
         bail!(
-            "nothing to check; try `websentinel check php=8.4.28`, or add your sites to the configuration"
+            "no PHP, Apache or nginx found on this computer. Give the versions of another one, \
+             such as `websentinel check php=8.4.28 nginx/1.30.8`, or see an example with \
+             `websentinel --demo`"
         );
     }
 
-    let https = HttpsTransport::default();
-    let (transport, clock): (&dyn Transport, &dyn Clock) = if demo {
-        (&demo::DemoTransport, &demo::DemoClock)
-    } else {
-        (&https, &SystemClock)
+    let mut store = match demo {
+        true => demo::storage()?,
+        false => paths.database()?,
     };
-    let checker = Checker::new(config, store, transport, clock)?;
-    let mut results = Vec::new();
-    for site in &sites {
-        let checked = checker.site(site).with_context(|| match &*site.name {
-            "" => "cannot check this".to_string(),
-            name => format!("cannot check {}", clean(name, 80)),
-        })?;
-        results.push((site, checked));
+    let https = HttpsTransport::default();
+    let (transport, clock): (&dyn Transport, &dyn Clock) = match (demo, args.offline) {
+        (true, _) => (&demo::DemoTransport, &demo::DemoClock),
+        (false, true) => (&Offline, &SystemClock),
+        (false, false) => (&https, &SystemClock),
+    };
+    let packages = Remember::new(transport);
+    let key = nvd_key(&config);
+    let is_watched = std::io::stderr().is_terminal();
+    let sync = Sync {
+        config: &config,
+        transport,
+        clock,
+        nvd_key: key.as_deref(),
+        progress: &|step| {
+            if is_watched {
+                eprintln!("  {step}...");
+            }
+        },
+        urgent: true,
+    };
+    let all: Vec<&Subject> = subjects.iter().collect();
+    if !demo && !args.offline {
+        // While a sync is running, what is there already has to do.
+        if let Ok(_lock) = paths.lock() {
+            prepare::prepare(&sync, &packages, &mut store, &all)?;
+        }
     }
 
-    let sources = source_states(config, store, clock.now())?;
+    let checker = Checker::new(&config, &store, &packages, clock)?;
+    let mut results: Vec<(&Subject, Vec<Checked>, Vec<String>)> = Vec::new();
+    for subject in &all {
+        let (mut checked, mut not_checked) = (Vec::new(), subject.unreadable.clone());
+        for result in checker.each(subject) {
+            match result {
+                Ok(result) => checked.push(result),
+                Err(error) => not_checked.push(format!("{error:#}")),
+            }
+        }
+        not_checked.iter_mut().for_each(|n| *n = clean(n, 400));
+        results.push((subject, checked, not_checked));
+    }
+
+    let sources = prepare::states(&sync, &store, &all)?;
     if args.json {
         let document = json!({
             "schema_version": 1,
             "synthetic": demo,
             "generated_at": stamp(clock.now()),
             "sources": sources.iter().map(SourceState::json).collect::<Vec<_>>(),
-            "sites": results.iter().map(|(s, r)| check::to_json(s, r)).collect::<Vec<_>>(),
+            "sites": results.iter().map(|(s, r, n)| check::to_json(s, r, n)).collect::<Vec<_>>(),
         });
         writeln!(out, "{document:#}")?;
+    } else if args.jsonl {
+        for finding in results.iter().flat_map(|(s, r, _)| check::findings(s, r)) {
+            writeln!(out, "{}", finding.json())?;
+        }
+        for why in results.iter().flat_map(|(_, _, n)| n) {
+            eprintln!("NOT CHECKED: {why}");
+        }
+        for source in sources.iter().filter(|s| s.is_bad()) {
+            eprintln!("{}", source.line());
+        }
     } else {
+        let mut text = Vec::new();
         if demo {
-            writeln!(out, "DEMO: every flaw below is made up.\n")?;
+            writeln!(text, "DEMO: every flaw below is made up.\n")?;
         }
-        for (site, checked) in &results {
-            check::print(site, checked, args.all, out)?;
+        for (subject, checked, not_checked) in &results {
+            if !subject.name.is_empty() {
+                writeln!(text, "== {} ==\n", clean(&subject.name, 80))?;
+            }
+            check::print(checked, args.all, &mut text)?;
+            for why in not_checked {
+                writeln!(text, "NOT CHECKED: {why}\n")?;
+            }
         }
-        freshness(&sources, out)?;
+        freshness(&sources, &mut text)?;
+        out.write_all(check::paint(&String::from_utf8_lossy(&text)).as_bytes())?;
     }
-    let mut checked = results.iter().flat_map(|(_, checked)| checked);
+    let mut checked = results.iter().flat_map(|(_, checked, _)| checked);
     if checked.any(|c| !c.supported || c.affected.iter().any(|f| f.included)) {
-        Ok(4)
-    } else if sources.iter().any(SourceState::is_bad) {
-        Ok(3)
-    } else {
-        Ok(0)
+        return Ok(exit::FINDINGS);
     }
+    let is_incomplete =
+        sources.iter().any(|s| s.outdated) || results.iter().any(|(_, _, n)| !n.is_empty());
+    Ok(match is_incomplete {
+        true => exit::COULD_NOT_RUN,
+        false => exit::CLEAN,
+    })
 }
 
 fn packages(files: &[PathBuf], json: bool, paths: &Paths, out: &mut impl Write) -> Result<u8> {
     if json && files.len() > 1 {
         bail!("--json works with one file at a time");
     }
-    // Works without `init`; the database only adds what CISA says.
+    // Works without a database, which only adds what CISA says.
     let store = Storage::open(&paths.database).ok();
     let https = HttpsTransport::default();
     let mut found = false;
@@ -602,7 +727,7 @@ fn packages(files: &[PathBuf], json: bool, paths: &Paths, out: &mut impl Write) 
         }
         found |= lockfile::check(&contents, &https, &SystemClock, store.as_ref(), json, out)?;
     }
-    Ok(if found { 4 } else { 0 })
+    Ok(if found { exit::FINDINGS } else { exit::CLEAN })
 }
 
 fn list(
@@ -1013,9 +1138,13 @@ fn doctor(paths: &Paths, out: &mut impl Write) -> Result<u8> {
     writeln!(out, "WebSentinel {}", env!("CARGO_PKG_VERSION"))?;
     writeln!(out, "Configuration  {}", paths.config.display())?;
     let config = paths.config()?;
-    writeln!(out, "               valid")?;
+    let state = match paths.config.exists() {
+        true => "valid",
+        false => "not there, so the defaults are used; `websentinel init` creates it",
+    };
+    writeln!(out, "               {state}")?;
     writeln!(out, "Database       {}", paths.database.display())?;
-    let store = Storage::open(&paths.database)?;
+    let store = paths.database()?;
     store.check()?;
     writeln!(out, "               healthy")?;
     let key = match nvd_key(&config) {

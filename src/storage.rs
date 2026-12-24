@@ -112,14 +112,14 @@ impl Storage {
     pub fn open(path: &Path) -> Result<Self> {
         if !path.exists() {
             bail!(
-                "no database at {}; run `websentinel init` first",
+                "no database at {}; run `websentinel sync` first",
                 path.display()
             );
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .with_context(|| format!("cannot open the database {}", path.display()))?;
         if version(&conn)? < MIGRATIONS.len() {
-            bail!("the database is from an older version; run `websentinel init` to upgrade it");
+            bail!("the database is from an older version; run `websentinel sync` to upgrade it");
         }
         Self::prepare(conn, None, MIGRATIONS)
     }

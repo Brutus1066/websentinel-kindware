@@ -956,6 +956,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kindware-core"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a0f181ce44a012f48cedcefc4a701215f7550b4fcad374fe91c4413c7afd896"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lab"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2469,12 +2480,14 @@ dependencies = [
 
 [[package]]
 name = "websentinel"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
+ "anstream",
  "anyhow",
  "clap",
  "directories",
  "jiff",
+ "kindware-core",
  "notify-rust",
  "ratatui",
  "rusqlite",

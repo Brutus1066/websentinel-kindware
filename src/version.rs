@@ -153,6 +153,86 @@ fn compare_part(mut a: &[u8], mut b: &[u8]) -> Ordering {
     Ordering::Equal
 }
 
+/// Orders package versions the way rpm does: pieces of digits or letters are
+/// compared one by one, and what stands between them does not count.
+pub fn compare_rpm(a: &str, b: &str) -> Ordering {
+    let split = |v: &str| {
+        let (epoch, rest) = match v.split_once(':') {
+            Some((epoch, rest)) => (epoch.parse().unwrap_or(0u64), rest.to_string()),
+            None => (0, v.to_string()),
+        };
+        let (version, release) = match rest.split_once('-') {
+            Some((version, release)) => (version.to_string(), release.to_string()),
+            None => (rest, String::new()),
+        };
+        (epoch, version, release)
+    };
+    let (a, b) = (split(a), split(b));
+    a.0.cmp(&b.0)
+        .then_with(|| compare_rpm_part(a.1.as_bytes(), b.1.as_bytes()))
+        .then_with(|| compare_rpm_part(a.2.as_bytes(), b.2.as_bytes()))
+}
+
+fn compare_rpm_part(mut a: &[u8], mut b: &[u8]) -> Ordering {
+    fn skip(text: &[u8]) -> &[u8] {
+        let is_piece = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'~' | b'^');
+        &text[text.iter().position(is_piece).unwrap_or(text.len())..]
+    }
+    fn piece<'a>(text: &mut &'a [u8]) -> (bool, &'a [u8]) {
+        let is_number = text.first().is_some_and(u8::is_ascii_digit);
+        let in_piece = |c: &u8| match is_number {
+            true => c.is_ascii_digit(),
+            false => c.is_ascii_alphabetic(),
+        };
+        let end = text.iter().position(|c| !in_piece(c)).unwrap_or(text.len());
+        let (piece, rest) = text.split_at(end);
+        *text = rest;
+        let zeros = match is_number {
+            true => piece.iter().take_while(|c| **c == b'0').count(),
+            false => 0,
+        };
+        (is_number, &piece[zeros..])
+    }
+    loop {
+        (a, b) = (skip(a), skip(b));
+        // `~` sorts before everything, even the end.
+        match (a.first() == Some(&b'~'), b.first() == Some(&b'~')) {
+            (true, true) => {
+                (a, b) = (&a[1..], &b[1..]);
+                continue;
+            }
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            (false, false) => {}
+        }
+        // `^` sorts after the end, but before anything else.
+        match (a.first() == Some(&b'^'), b.first() == Some(&b'^')) {
+            (true, true) => {
+                (a, b) = (&a[1..], &b[1..]);
+                continue;
+            }
+            (true, false) if b.is_empty() => return Ordering::Greater,
+            (true, false) => return Ordering::Less,
+            (false, true) if a.is_empty() => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            (false, false) => {}
+        }
+        if a.is_empty() || b.is_empty() {
+            return a.len().cmp(&b.len());
+        }
+        let ((a_is_number, x), (b_is_number, y)) = (piece(&mut a), piece(&mut b));
+        let order = match (a_is_number, b_is_number) {
+            (true, true) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+            (false, false) => x.cmp(y),
+            // A number is newer than letters.
+            (number, _) => number.cmp(&!number),
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +284,28 @@ mod tests {
         assert_eq!(compare_packages("1.0-01", "1.0-1"), Ordering::Equal);
         assert_eq!(upstream("1:8.4.11-1~deb13u1"), "8.4.11");
         assert_eq!(upstream("2.4.62"), "2.4.62");
+    }
+
+    #[test]
+    fn orders_packages_like_rpm() {
+        for (low, high) in [
+            ("1.20.1-22.el9_6.3", "1.20.1-22.el9_6.10"),
+            ("1.20.1-22.el9", "1.20.1-22.el9_6.3"),
+            (
+                "2:1.20.1-32.el9_9.1.rocky.0.1",
+                "2:1.20.1-32.el9_9.2.rocky.0.1",
+            ),
+            ("2.4.62-1.el9", "1:2.4.1-1.el9"),
+            ("8.0.30-8.el9_9.3", "8.0.30-8.el9_9.3.alma.2"),
+            ("8.0.9-1.el9", "8.0.30-1.el9"),
+            ("1.0~rc1-1", "1.0-1"),
+            ("1.0-1", "1.0^git1-1"),
+            ("1.0^git1-1", "1.0.1-1"),
+            ("1.0a-1", "1.0.1-1"),
+        ] {
+            assert_eq!(compare_rpm(low, high), Ordering::Less, "{low} {high}");
+            assert_eq!(compare_rpm(high, low), Ordering::Greater);
+        }
+        assert_eq!(compare_rpm("0:1.0-1", "1.0-01"), Ordering::Equal);
     }
 }

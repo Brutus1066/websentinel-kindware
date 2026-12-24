@@ -10,7 +10,7 @@ use anyhow::Result;
 use jiff::SignedDuration;
 use serde_json::json;
 
-use crate::check::{Checked, Checker};
+use crate::check::{Checked, Checker, Subject};
 use crate::clock::Clock;
 use crate::config::{Config, WebhookFormat};
 use crate::http::Transport;
@@ -93,17 +93,21 @@ enum Kind {
     },
 }
 
+/// A subject to watch, or the name of one and why it cannot be checked.
+pub type Target = (String, Result<Subject, String>);
+
 /// Checks every site and tells each channel what it has not heard yet.
 /// Returns whether every site was checked and every message got through.
 pub fn round(
     config: &Config,
+    targets: &[Target],
     store: &mut Storage,
     transport: &dyn Transport,
     clock: &dyn Clock,
     channels: &[Channel],
     out: &mut impl Write,
 ) -> Result<bool> {
-    let news = collect(config, store, transport, clock, out)?;
+    let news = collect(config, targets, store, transport, clock, out)?;
     let mut complete = !news.iter().any(|n| n.kind == Kind::Unchecked);
     for channel in channels {
         let mut fresh = Vec::new();
@@ -120,15 +124,19 @@ pub fn round(
         }
         let result = match channel {
             Channel::Screen => {
-                writeln!(out, "{}", lines(config, &fresh, true).join("\n"))?;
+                writeln!(out, "{}", lines(targets, &fresh, true).join("\n"))?;
                 Ok(())
             }
-            Channel::Desktop => desktop(&lines(config, &fresh, true)),
+            Channel::Desktop => desktop(&lines(targets, &fresh, true)),
             Channel::Webhook {
                 url,
                 format,
                 site_names,
-            } => webhook(url.as_deref(), *format, &lines(config, &fresh, *site_names)),
+            } => webhook(
+                url.as_deref(),
+                *format,
+                &lines(targets, &fresh, *site_names),
+            ),
         };
         match result {
             Ok(()) => {
@@ -150,6 +158,7 @@ pub fn round(
 
 fn collect(
     config: &Config,
+    targets: &[Target],
     store: &Storage,
     transport: &dyn Transport,
     clock: &dyn Clock,
@@ -187,21 +196,35 @@ fn collect(
         }
     }
     let checker = Checker::new(config, store, transport, clock)?;
-    for (index, site) in config.sites.iter().enumerate() {
-        match checker.site(site) {
+    for (index, (site, subject)) in targets.iter().enumerate() {
+        let results = match subject {
+            Ok(subject) => checker.subject(subject).map_err(|e| format!("{e:#}")),
+            Err(error) => Err(error.clone()),
+        };
+        match results {
             Ok(results) => {
+                for why in subject.iter().flat_map(|s| &s.unreadable) {
+                    // Without the reason, which can name your folders.
+                    let product = why.split(' ').next().unwrap_or("program");
+                    news.push(News {
+                        key: format!("unreadable|{why}"),
+                        site: None,
+                        subject: format!("one {product} on this computer could not be checked"),
+                        kind: Kind::Problem,
+                    });
+                }
                 for checked in &results {
-                    site_news(&site.name, index + 1, checked, &mut news);
+                    site_news(site, index + 1, checked, &mut news);
                 }
             }
             Err(error) => {
-                let name = clean(&site.name, 80);
-                let error = clean(&format!("{error:#}"), 300);
+                let name = clean(site, 80);
+                let error = clean(&error, 300);
                 writeln!(out, "WARNING cannot check {name}: {error}")?;
                 // Said again each day for as long as it lasts.
                 let today = &clock.now().to_string()[..10];
                 news.push(News {
-                    key: format!("unchecked|{}|{today}", site.name),
+                    key: format!("unchecked|{site}|{today}"),
                     site: Some(index + 1),
                     subject: String::new(),
                     kind: Kind::Unchecked,
@@ -250,7 +273,7 @@ fn site_news(site: &str, number: usize, checked: &Checked, news: &mut Vec<News>)
 /// One line per subject, what is being exploited first. Built only from ids,
 /// versions and your own site names, so a source's prose never reaches a chat
 /// window.
-fn lines(config: &Config, news: &[&News], site_names: bool) -> Vec<String> {
+fn lines(targets: &[Target], news: &[&News], site_names: bool) -> Vec<String> {
     #[derive(Default)]
     struct Group<'a> {
         flaws: Vec<&'a str>,
@@ -298,8 +321,8 @@ fn lines(config: &Config, news: &[&News], site_names: bool) -> Vec<String> {
         text
     };
     for ((site, subject), group) in groups {
-        let name = match config.sites.get(site - 1) {
-            Some(s) if site_names => clean(&s.name, 60),
+        let name = match targets.get(site - 1) {
+            Some((name, _)) if site_names => clean(name, 60),
             _ => format!("site {site}"),
         };
         if group.unchecked {

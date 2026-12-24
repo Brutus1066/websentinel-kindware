@@ -62,6 +62,8 @@ pub struct Watch {
     technologies: Vec<String>,
     pub initial_backfill_days: u32,
     pub every_hours: u32,
+    /// Also check the PHP, Apache and nginx installed here.
+    pub this_computer: bool,
     /// GitHub projects whose security advisories you want to hear about.
     pub repositories: Vec<String>,
 }
@@ -192,6 +194,7 @@ impl Default for Watch {
                 .collect(),
             initial_backfill_days: 30,
             every_hours: 6,
+            this_computer: true,
             repositories: Vec::new(),
         }
     }
@@ -351,7 +354,7 @@ impl Config {
             if site.name.trim().is_empty() {
                 problems.push(format!("{name}: needs a name"));
             }
-            if let Err(problem) = check::plan(site) {
+            if let Err(problem) = check::Subject::from_site(site) {
                 problems.push(format!("{name}: {problem}"));
             }
             for (product, _) in site.versions() {

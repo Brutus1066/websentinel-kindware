@@ -117,6 +117,7 @@ pub fn storage() -> Result<Storage> {
         clock: &DemoClock,
         nvd_key: None,
         progress: &|_| {},
+        urgent: false,
     };
     sync.run(&mut store)?;
     Ok(store)

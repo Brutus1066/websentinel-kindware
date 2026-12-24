@@ -3,10 +3,11 @@
 use std::cell::Cell;
 
 use jiff::Timestamp;
+use websentinel::check::Subject;
 use websentinel::clock::Clock;
 use websentinel::config::{Config, Site};
 use websentinel::demo::{self, DemoClock, DemoTransport};
-use websentinel::notify::{self, Channel};
+use websentinel::notify::{self, Channel, Target};
 use websentinel::sources::github::Notice;
 use websentinel::storage::Storage;
 
@@ -25,8 +26,13 @@ fn config() -> Config {
 
 fn round(config: &Config, store: &mut Storage, channels: &[Channel]) -> (bool, String) {
     let mut out = Vec::new();
+    let sites = config.sites.iter();
+    let targets: Vec<Target> = sites
+        .map(|site| (site.name.clone(), Subject::from_site(site)))
+        .collect();
     let delivered = notify::round(
         config,
+        &targets,
         store,
         &DemoTransport,
         &DemoClock,
@@ -178,6 +184,7 @@ fn old_data_is_reported_rather_than_silence() {
     let mut out = Vec::new();
     notify::round(
         &Config::default(),
+        &[],
         &mut store,
         &DemoTransport,
         &clock,

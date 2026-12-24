@@ -1,7 +1,8 @@
 //! The only way out to the network: fixed HTTPS hosts, no redirects, bounded
 //! time, bounded size, paced and with a limited number of retries.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ pub enum FetchError {
     Unavailable(String),
     #[error("unexpected response: {0}")]
     Malformed(String),
+    #[error("not asked, because of --offline")]
+    Offline,
     #[error("blocked request to a host that is not allowed")]
     Blocked,
 }
@@ -45,7 +48,7 @@ impl FetchError {
         match self {
             Self::RateLimited { .. } => "rate_limited",
             Self::Unauthorized(_) => "unauthorized",
-            Self::Unavailable(_) => "unavailable",
+            Self::Unavailable(_) | Self::Offline => "unavailable",
             Self::Malformed(_) | Self::Blocked => "malformed",
         }
     }
@@ -67,6 +70,60 @@ pub trait Transport {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<Response, FetchError>;
+
+    /// Several GET requests, answered in the same order. May run a few of
+    /// them side by side.
+    fn get_all(&self, urls: &[String]) -> Vec<Result<Response, FetchError>> {
+        urls.iter().map(|url| self.send(url, &[], None)).collect()
+    }
+}
+
+/// Never asks anybody.
+pub struct Offline;
+
+impl Transport for Offline {
+    fn send(&self, _: &str, _: &[(&str, &str)], _: Option<&str>) -> Result<Response, FetchError> {
+        Err(FetchError::Offline)
+    }
+}
+
+/// Remembers answers to questions, so that nobody is asked the same twice
+/// within one run.
+pub struct Remember<'a> {
+    inner: &'a dyn Transport,
+    answers: RefCell<HashMap<(String, Option<String>), Response>>,
+}
+
+impl<'a> Remember<'a> {
+    pub fn new(inner: &'a dyn Transport) -> Self {
+        Self {
+            inner,
+            answers: RefCell::default(),
+        }
+    }
+}
+
+impl Transport for Remember<'_> {
+    fn send(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<Response, FetchError> {
+        let key = (url.to_string(), body.map(String::from));
+        if let Some(answer) = self.answers.borrow().get(&key) {
+            return Ok(answer.clone());
+        }
+        let answer = self.inner.send(url, headers, body)?;
+        if answer.status == 200 {
+            self.answers.borrow_mut().insert(key, answer.clone());
+        }
+        Ok(answer)
+    }
+
+    fn get_all(&self, urls: &[String]) -> Vec<Result<Response, FetchError>> {
+        self.inner.get_all(urls)
+    }
 }
 
 /// On GitHub only a repository's advisory list may be asked for.
@@ -101,6 +158,22 @@ impl Default for HttpsTransport {
 }
 
 impl Transport for HttpsTransport {
+    fn get_all(&self, urls: &[String]) -> Vec<Result<Response, FetchError>> {
+        std::thread::scope(|scope| {
+            let running: Vec<_> = urls
+                .iter()
+                .map(|url| scope.spawn(|| self.send(url, &[], None)))
+                .collect();
+            running
+                .into_iter()
+                .map(|thread| {
+                    let failed = || Err(FetchError::Unavailable("the request failed".into()));
+                    thread.join().unwrap_or_else(|_| failed())
+                })
+                .collect()
+        })
+    }
+
     fn send(
         &self,
         url: &str,
@@ -178,6 +251,8 @@ pub struct Fetcher<'a> {
     clock: &'a dyn Clock,
     gap: Duration,
     last: Cell<Option<Timestamp>>,
+    /// Somebody is looking at the screen, so give up soon.
+    is_urgent: bool,
 }
 
 impl<'a> Fetcher<'a> {
@@ -187,7 +262,30 @@ impl<'a> Fetcher<'a> {
             clock,
             gap,
             last: Cell::new(None),
+            is_urgent: false,
         }
+    }
+
+    pub fn urgent(mut self, is_urgent: bool) -> Self {
+        self.is_urgent = is_urgent;
+        self
+    }
+
+    /// Like `get`, for several addresses that are asked side by side. What
+    /// fails for a moment is tried again on its own.
+    pub fn get_all(&self, urls: &[String]) -> Vec<Result<Response, FetchError>> {
+        self.pace();
+        let answers = self.transport.get_all(urls);
+        self.last.set(Some(self.clock.now()));
+        let answers = urls.iter().zip(answers);
+        answers
+            .map(|(url, answer)| match answer.and_then(check) {
+                Err(FetchError::RateLimited { .. } | FetchError::Unavailable(_)) => {
+                    self.get(url, &[])
+                }
+                other => other,
+            })
+            .collect()
     }
 
     /// Returns only 200 and 304 responses.
@@ -211,14 +309,17 @@ impl<'a> Fetcher<'a> {
             let result = self.transport.send(url, headers, body).and_then(check);
             self.last.set(Some(self.clock.now()));
 
-            let backoff = Duration::from_secs(5 << attempt);
+            let (attempts, backoff, longest) = match self.is_urgent {
+                true => (2, Duration::from_secs(1), Duration::from_secs(5)),
+                false => (ATTEMPTS, Duration::from_secs(5 << attempt), MAX_WAIT),
+            };
             let wait = match &result {
                 Err(FetchError::RateLimited { retry_after }) => retry_after.unwrap_or(backoff),
                 Err(FetchError::Unavailable(_)) => backoff,
                 _ => return result,
             };
             // A long wait is left to the next sync instead of blocking here.
-            if attempt == ATTEMPTS || wait > MAX_WAIT {
+            if attempt == attempts || wait > longest {
                 return result;
             }
             self.clock.sleep(wait);

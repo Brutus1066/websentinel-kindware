@@ -1,68 +1,59 @@
 # WebSentinel
 
-Tell it which **PHP**, **Apache** and **nginx** versions you run. It tells you which known flaws affect them, which of those are being exploited, and what to update to.
+Which known flaws are in the **PHP**, **Apache** and **nginx** you run, which of them are being exploited, and what fixes them?
 
-It runs on your own machine, never connects to your sites, and is free. By LAZYFROG, from [kindware.dev](https://kindware.dev).
+Type `websentinel`. It finds the ones on that computer and tells you, in about 20 seconds the first time and right away after that. No setup, no account.
 
-[![Checking a PHP version](https://iili.io/oxbLkRS.png)](https://freeimage.host/i/oxbLkRS)
+![WebSentinel on a computer with an old PHP: 28 known flaws, the most urgent first, and the release that fixes them all](https://raw.githubusercontent.com/Brutus1066/websentinel-kindware/main/docs/websentinel.png)
 
-## Download
+It runs on your own machine, never connects to your sites, and changes nothing. By LAZYFROG, from [kindware.dev](https://kindware.dev).
 
-Get the file for your system from the [latest release](https://github.com/Brutus1066/websentinel-kindware/releases/latest), unpack it and run `websentinel` in a terminal. There is nothing to install.
+## Install
 
-| System | File |
-|---|---|
-| Windows | `windows-x64.zip` |
-| Linux | `linux-x64.tar.gz` |
-| Linux on 64-bit ARM | `linux-arm64.tar.gz` |
+On Linux and macOS:
 
-The Windows file is not signed, so Windows may warn about it. `SHA256SUMS.txt` has the checksums, and you can confirm that GitHub built a file from this code:
+```sh
+curl -fsSL https://raw.githubusercontent.com/Brutus1066/websentinel-kindware/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Brutus1066/websentinel-kindware/main/install.ps1 | iex
+```
+
+Both check the SHA-256 of what they download. Or take a file from the [latest release](https://github.com/Brutus1066/websentinel-kindware/releases/latest), or use `cargo install websentinel --locked` with Rust 1.89 or newer. You can confirm that GitHub built a file from this code:
 
 ```sh
 gh attestation verify FILE --repo Brutus1066/websentinel-kindware
 ```
 
-Or install it from [crates.io](https://crates.io/crates/websentinel) with [Rust](https://rustup.rs) 1.89 or newer:
+## Use
 
 ```sh
-cargo install websentinel --locked
+websentinel                                  # this computer
+websentinel check nginx/1.26.3 php=8.4.11    # another one: type or paste its versions
+websentinel check "PHP 8.4.11 (cli)" --all   # everything, also the less urgent
+websentinel --demo                           # made-up results, without the network
 ```
 
-## Usage
+**On this computer** it reads the records of the package manager and the version inside the program files. It starts none of those programs. It knows packages of Debian, Ubuntu, Alpine, AlmaLinux, Rocky and Red Hat, builds in `/usr/local`, Homebrew, cPanel, Plesk, Remi and aaPanel, and on Windows XAMPP, Laragon, WampServer, Scoop and WinGet. What it finds but cannot read is listed as not checked.
+
+**Packages of a Linux distribution** get fixes without a new release number, so `nginx 1.26.3` alone proves nothing. The distribution's own records are used instead. For another computer, give the full package version, and the distribution if the version does not name it:
 
 ```sh
-websentinel init      # create the settings file and database
-websentinel sync      # download advisories; the first run takes about five minutes
-websentinel check php=8.2.33 nginx=1.30.1
+websentinel check nginx=1.26.3-3+deb13u1
+websentinel check nginx=1.20.1-22.el9_6.3 --distribution rocky-9
 ```
 
-`websentinel --demo check` shows made-up results without downloading anything:
+| Where from | How it is judged |
+|---|---|
+| Official releases, nginx.org, Surý, Remi | By the project's own list of flaws |
+| Debian, Ubuntu | By their records, which cover every flaw |
+| Alpine | By its fixes. What it has not fixed counts as open |
+| AlmaLinux, Rocky, Red Hat | By their fixes. What they have not mentioned is listed as unclear, because it may not apply |
 
-```
-php 8.2.34
-  8.2 gets security fixes until 2026-12-31, 24 more days
-  UPDATE to 8.2.36, which fixes all 2
-  2 known flaws, 0 with confirmed exploitation
-
-  CVE-1900-0001    CRITICAL  9.8  DEMO: session data can lead to remote code execution
-                                  42% chance of exploitation in 30 days
-```
-
-## Check your servers
-
-**Official releases**, including packages from nginx.org: give the version number.
-
-```sh
-websentinel check php=8.4.27 apache-httpd=2.4.70 --os linux
-```
-
-**Debian and Ubuntu packages** get fixes without a new upstream version, so the number alone proves nothing. Give the distribution and the full package version (`dpkg-query -W nginx` prints it), and the distribution's own records are used instead:
-
-```sh
-websentinel check nginx=1.26.3-3+deb13u1 --distribution debian-13
-```
-
-**Several sites**: put them in the settings file once, then just run `websentinel check`. The file has an example, and `websentinel doctor` says where it is.
+**Several sites**: `websentinel init` creates a settings file with an example. Put your sites in it, and `websentinel` checks them too.
 
 Each flaw is affected, not affected or unclear. The project's own security page counts most, then the CVE record, then CISA and NVD. If none of them settles it, the flaw is listed as unclear. It is never counted as safe.
 
@@ -73,8 +64,6 @@ websentinel packages composer.lock package-lock.json
 ```
 
 This covers libraries from Packagist and npm, including Three.js, and gives one version to update to for each.
-
-[![Checking a lock file](https://iili.io/oxbL6fj.png)](https://freeimage.host/i/oxbL6fj)
 
 ## Old code, new flaws
 
@@ -87,6 +76,7 @@ Researchers now use AI tools to search code that people stopped looking at long 
 ## Follow the news
 
 ```sh
+websentinel sync      # downloads everything; two to three minutes
 websentinel advisory list
 websentinel advisory show CVE-2026-109618
 websentinel report daily --format bbcode
@@ -101,7 +91,7 @@ websentinel report daily --format bbcode
 | `sources status` | When each source last worked |
 | `doctor` | Checks the installation, without using the network |
 
-Reports come as `markdown`, `bbcode`, `html`, `csv` or `json`. `check`, `packages`, `advisory` and `sources` have `--json`.
+Reports come as `markdown`, `bbcode`, `html`, `csv` or `json`. `check`, `packages`, `advisory` and `sources` have `--json`. `check --jsonl` prints one finding per line in the format all Kindware tools share.
 
 An advisory passes your policy when CISA lists it as exploited, its CVSS score is 7.0 or higher, or nobody has scored it yet. You can change all of this in the settings file.
 
@@ -109,13 +99,11 @@ An advisory passes your policy when CISA lists it as exploited, its CVSS score i
 
 ## Be told when something changes
 
-With your sites in the settings file, run:
-
 ```sh
 websentinel watch
 ```
 
-It syncs and checks every 6 hours and says only what is new: a flaw that now affects you, one that has started being exploited, a release that stopped getting fixes, or a source that has gone quiet. Messages show on screen, and in the settings file you can add:
+It checks this computer and the sites in your settings every 6 hours and says only what is new: a flaw that now affects you, one that has started being exploited, a release that stopped getting fixes, or a source that has gone quiet. Messages show on screen, and in the settings file you can add:
 
 - **A desktop notification**: `desktop = true`.
 - **Discord, Slack or ntfy**: put the webhook address in an environment variable and write the variable's name as `webhook_env`. Your site names are left out unless you set `send_site_names = true`.
@@ -160,18 +148,21 @@ Everything in one full-screen view: your sites, advisories with search and filte
 | Code | Meaning |
 |---|---|
 | 0 | Nothing that passes your policy. There may still be unclear ones to look at |
-| 1 | It failed |
-| 2 | Wrong usage or settings |
-| 3 | Data is missing or out of date, or `watch --once` could not check a site or deliver a message |
-| 4 | `check` found flaws that pass your policy or a version that no longer gets fixes, or `packages` found any flaw |
+| 1 | `check` found flaws that pass your policy or a version that no longer gets fixes, or `packages` found any flaw |
+| 2 | It could not check: wrong usage, missing or outdated data, or a message that `watch --once` could not deliver |
 
-A free [NVD API key](https://nvd.nist.gov/developers/request-an-api-key) makes syncing faster. Put it in the `WEBSENTINEL_NVD_KEY` environment variable, never in the settings file.
+These are the same in all Kindware tools. Up to 0.3, flaws gave 4 and missing data 3.
+
+A free [NVD API key](https://nvd.nist.gov/developers/request-an-api-key) makes `sync` faster. Put it in the `WEBSENTINEL_NVD_KEY` environment variable, never in the settings file.
 
 ## Limits
 
-- It is not a scanner. It trusts the versions you give it and does not look at your configuration.
+- It is not a scanner. It looks at versions, not at your configuration.
+- It does not look inside containers. Run it in the container, or paste what `docker exec NAME nginx -v` prints.
+- A program that was updated but not restarted still runs the old version. Only the installed one is seen.
+- The Apache that comes with macOS is left out, because only Apple can update it.
 - "No known flaw" means none in these sources. PHP's own list starts in 2023, so for PHP older than 8.2 some flaws are missing.
-- Only Apache 2.4 can be checked. NGINX Plus, and distributions other than Debian and Ubuntu, are not supported.
+- Only Apache 2.4 can be checked, and NGINX Plus cannot. Packages of other distributions are judged by their release number, which can list flaws they have already fixed. It says so.
 - Third-party Apache and nginx modules are mostly not covered.
 
 ## What leaves your computer
@@ -180,10 +171,11 @@ There are no accounts and no analytics.
 
 | When | Who is contacted | What is sent |
 |---|---|---|
-| `sync` | nvd.nist.gov, cisa.gov, mitre.org (for cve.org), first.org, php.net, api.github.com, httpd.apache.org, nginx.org, endoflife.date | Requests for public advisories, and your NVD key to NVD if you set one |
+| `websentinel`, `check` | php.net, httpd.apache.org or nginx.org, api.github.com, cisa.gov, endoflife.date, mitre.org (for cve.org), first.org, sometimes nvd.nist.gov | Requests for their public lists, at most once a day, and the ids of the flaws it found |
+| the same, with packages of a distribution | osv.dev | Package name and distribution, not your version |
+| `check --offline` | Nobody | Nothing |
+| `sync`, `watch` | The same, and always nvd.nist.gov | Requests for public advisories, and your NVD key to NVD if you set one |
 | `sync` with `watch.repositories` | api.github.com | The names of those projects |
-| `check` | Nobody | Nothing |
-| `check` with Debian or Ubuntu packages | osv.dev | Package name and distribution, not your version |
 | `packages` | osv.dev | Names and versions of the libraries that come from npm or Packagist. Others are skipped |
 | `watch` with a webhook | The address you gave | Product versions, flaw ids and project names. Site names only if you allow it |
 

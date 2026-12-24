@@ -48,6 +48,34 @@ struct Latest {
     name: String,
 }
 
+/// How long a distribution's release gets security fixes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Support {
+    pub supported: bool,
+    pub ends: Option<String>,
+    /// The end of what some distributions offer after that, often paid.
+    pub extended: Option<String>,
+}
+
+/// Reads one release from a distribution's page at endoflife.date.
+pub fn distribution(body: &[u8], release: &str) -> Option<Support> {
+    let all: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let releases = all.get("result")?.get("releases")?.as_array()?;
+    let found = releases
+        .iter()
+        .find(|r| r.get("name").and_then(|n| n.as_str()) == Some(release))?;
+    let date = |key: &str| {
+        let text = found.get(key)?.as_str()?;
+        text.parse::<jiff::civil::Date>().ok()?;
+        Some(text.to_string())
+    };
+    Some(Support {
+        supported: !found.get("isEol")?.as_bool()?,
+        ends: date("eolFrom"),
+        extended: date("eoesFrom"),
+    })
+}
+
 pub fn parse(technology: Technology, body: &[u8]) -> Result<Vec<Branch>, String> {
     let branches: Vec<_> = if technology == Technology::Php {
         let all: Vec<PhpBranch> = serde_json::from_slice(body).map_err(|e| e.to_string())?;
@@ -112,6 +140,20 @@ fn branch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_distribution() {
+        let body = br#"{"result":{"releases":[
+            {"name":"13","isEol":false,"eolFrom":"2030-06-30","eoesFrom":"2035-06-30"},
+            {"name":"11","isEol":true,"eolFrom":"2026-08-31","eoesFrom":"2031-06-30"}]}}"#;
+        let eleven = distribution(body, "11").unwrap();
+        assert!(!eleven.supported);
+        assert_eq!(eleven.ends.as_deref(), Some("2026-08-31"));
+        assert_eq!(eleven.extended.as_deref(), Some("2031-06-30"));
+        assert!(distribution(body, "13").unwrap().supported);
+        assert_eq!(distribution(body, "14"), None);
+        assert_eq!(distribution(b"[]", "13"), None);
+    }
 
     #[test]
     fn only_what_php_calls_supported_is_supported() {

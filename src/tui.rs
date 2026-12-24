@@ -16,7 +16,7 @@ use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 use crate::check::{self, Checked, Checker};
 use crate::cli::{self, Paths};
 use crate::clock::{Clock, SystemClock};
-use crate::config::{Config, Site};
+use crate::config::Config;
 use crate::demo;
 use crate::domain::{Branch, Technology};
 use crate::http::{HttpsTransport, Transport};
@@ -52,7 +52,7 @@ const GITHUB: usize = 2;
 const SITES: usize = 3;
 const REPORTS: usize = 7;
 
-type SiteResult = (Site, Result<Vec<Checked>, String>);
+type SiteResult = (String, Result<Vec<Checked>, String>);
 
 /// Everything shown, read in one go.
 struct Data {
@@ -87,16 +87,14 @@ impl Data {
             (&https, &SystemClock)
         };
         let checker = Checker::new(config, store, transport, clock)?;
-        let configured = if demo {
-            vec![demo::site()]
-        } else {
-            config.sites.clone()
-        };
-        let sites = configured
+        let sites = cli::targets(config, demo)
             .into_iter()
-            .map(|site| {
-                let result = checker.site(&site).map_err(|e| format!("{e:#}"));
-                (site, result)
+            .map(|(name, subject)| {
+                let result = subject.and_then(|s| {
+                    let checked = checker.subject(&s);
+                    checked.map_err(|e| format!("{e:#}"))
+                });
+                (name, result)
             })
             .collect();
 
@@ -191,12 +189,12 @@ impl App {
     }
 
     /// (site, product) pairs, or a site that could not be checked.
-    fn site_rows(&self) -> Vec<(&Site, Result<&Checked, &str>)> {
+    fn site_rows(&self) -> Vec<(&str, Result<&Checked, &str>)> {
         let mut rows = Vec::new();
         for (site, result) in &self.data.sites {
             match result {
-                Ok(list) => rows.extend(list.iter().map(|c| (site, Ok(c)))),
-                Err(error) => rows.push((site, Err(error.as_str()))),
+                Ok(list) => rows.extend(list.iter().map(|c| (site.as_str(), Ok(c)))),
+                Err(error) => rows.push((site.as_str(), Err(error.as_str()))),
             }
         }
         rows
@@ -324,7 +322,8 @@ impl App {
                 match rows.get(self.selected) {
                     Some((site, Ok(checked))) => {
                         let one = std::slice::from_ref(*checked);
-                        check::print(site, one, true, &mut text)?;
+                        writeln!(text, "== {} ==\n", clean(site, 80))?;
+                        check::print(one, true, &mut text)?;
                     }
                     Some((_, Err(error))) => text = error.as_bytes().to_vec(),
                     None => return Ok(()),
@@ -457,11 +456,11 @@ impl App {
         ];
         if self.data.sites.is_empty() {
             lines.push(Line::raw(
-                "  None yet. Add [[sites]] to the settings file, shown in view 7.",
+                "  None here. Add [[sites]] to the settings file, shown in view 7.",
             ));
         }
         for (site, result) in self.site_rows() {
-            let name = clean(&site.name, 20);
+            let name = clean(site, 20);
             lines.push(match result {
                 Ok(checked) => {
                     let (word, style) = verdict_of(checked);
@@ -568,14 +567,14 @@ impl App {
                     let (word, style) = verdict_of(checked);
                     let update = checked.notes.iter().find(|n| n.starts_with("UPDATE"));
                     Row::new([
-                        Span::raw(clean(&site.name, 30)),
+                        Span::raw(clean(site, 30)),
                         Span::raw(format!("{} {}", checked.product, checked.version)),
                         Span::styled(word, style),
                         Span::raw(update.cloned().unwrap_or_default()),
                     ])
                 }
                 Err(error) => Row::new([
-                    Span::raw(clean(&site.name, 30)),
+                    Span::raw(clean(site, 30)),
                     Span::raw(""),
                     Span::styled("NOT CHECKED", orange()),
                     Span::raw(clean(error, 200)),

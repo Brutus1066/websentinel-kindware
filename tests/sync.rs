@@ -81,6 +81,7 @@ impl World {
             clock: &self.clock,
             nvd_key: None,
             progress: &|_| {},
+            urgent: false,
         };
         sync.run(&mut self.store).unwrap()
     }

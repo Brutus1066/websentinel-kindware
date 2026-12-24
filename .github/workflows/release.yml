@@ -1,7 +1,13 @@
-name: Release
+name: release
+
+# Push a tag like v0.1.0 to build the binaries, attest them and attach them to a draft
+# GitHub release. Run it by hand (workflow_dispatch) to build and check every binary
+# without making a release. Publishing to crates.io is done by hand.
+
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -9,11 +15,15 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64 }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+          # built on Apple silicon for Intel Macs; run under Rosetta below
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x64 }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -26,24 +36,37 @@ jobs:
         with:
           persist-credentials: false
       - name: The tag must match Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup target add ${{ matrix.target }}
-      - run: cargo test --release --locked --target ${{ matrix.target }}
+      - if: matrix.name != 'macos-x64'
+        run: cargo test --release --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Pack
+      - name: Check and pack
         run: |
-          folder="websentinel-$GITHUB_REF_NAME-${{ matrix.name }}"
-          mkdir "$folder"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$folder/"
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp "target/${{ matrix.target }}/release/websentinel.exe" "$folder/"
-            "./$folder/websentinel.exe" --version
-            7z a "$folder.zip" "$folder"
+          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
+          exe=websentinel
+          [ "$RUNNER_OS" = Windows ] && exe=websentinel.exe
+          bin="target/${{ matrix.target }}/release/$exe"
+          if [ "${{ matrix.name }}" = macos-x64 ]; then
+            softwareupdate --install-rosetta --agree-to-license > /dev/null 2>&1 || true
+            out=$(arch -x86_64 "$bin" --version)
           else
-            cp "target/${{ matrix.target }}/release/websentinel" "$folder/"
-            "./$folder/websentinel" --version
+            out=$("$bin" --version)
+          fi
+          echo "$out"
+          [ "$out" = "websentinel $version" ]
+          case "${{ matrix.name }}" in
+            linux-*) file "$bin" | grep -Eq "static(ally|-pie) linked" ;;
+          esac
+          folder="websentinel-v$version-${{ matrix.name }}"
+          mkdir "$folder"
+          cp "$bin" README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$folder/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$folder.zip" "$folder" > /dev/null
+          else
             tar czf "$folder.tar.gz" "$folder"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -55,6 +78,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:

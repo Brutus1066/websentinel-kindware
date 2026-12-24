@@ -16,6 +16,8 @@ technologies = ["php", "apache-httpd", "nginx"]
 initial_backfill_days = 30
 # Hours between rounds of `websentinel watch`.
 every_hours = 6
+# Also check the PHP, Apache and nginx installed on this computer.
+this_computer = true
 # GitHub projects whose security advisories you want to hear about, up to 10,
 # such as ["WordPress/wordpress-develop", "composer/composer"].
 repositories = []
@@ -73,8 +75,8 @@ send_site_names = false
 # os = "linux"
 # unused = ["ext-soap"]
 #
-# For Debian or Ubuntu packages, name the release and give the full package
-# version, as printed by: dpkg-query -W nginx
+# For packages of a Linux distribution, name it and give the full package version.
+# debian-13, ubuntu-24.04, alpine-3.22, almalinux-9, rocky-9 and rhel-9 look like this:
 #
 # [[sites]]
 # name = "blog"

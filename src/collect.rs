@@ -1,6 +1,6 @@
 //! Runs a sync: fetch, normalise, store, and remember how far we got.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -19,8 +19,10 @@ use crate::text::clean;
 /// Windows overlap, in case NVD publishes a change late.
 const OVERLAP: SignedDuration = SignedDuration::from_hours(2);
 /// Individual NVD lookups per sync, without and with a key.
-const REFRESH_LIMIT: [u32; 2] = [20, 200];
+const REFRESH_LIMIT: [u32; 2] = [5, 200];
 const CVE_LIMIT: u32 = 500;
+/// Records asked for side by side at cve.org.
+const CVE_TOGETHER: usize = 4;
 const MAX_RESTARTS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +64,8 @@ pub struct Sync<'a> {
     pub clock: &'a dyn Clock,
     pub nvd_key: Option<&'a str>,
     pub progress: &'a dyn Fn(&str),
+    /// Somebody is waiting, so a source that does not answer is given up soon.
+    pub urgent: bool,
 }
 
 impl Sync<'_> {
@@ -75,7 +79,11 @@ impl Sync<'_> {
             .collect()
     }
 
-    fn source(&self, store: &mut Storage, name: &'static str) -> Result<SourceReport> {
+    fn fetcher(&self, gap: Duration) -> Fetcher<'_> {
+        Fetcher::new(self.transport, self.clock, gap).urgent(self.urgent)
+    }
+
+    pub fn source(&self, store: &mut Storage, name: &'static str) -> Result<SourceReport> {
         let mut counts = Counts::default();
         let now = self.clock.now();
         if let Some(at) = store.source(name)?.next_retry
@@ -133,7 +141,7 @@ impl Sync<'_> {
         // An unchanged catalogue must still be read if the watch list changed.
         let etag = cursor.etag.filter(|_| cursor.watched == watched);
         let headers: Vec<_> = etag.iter().map(|e| ("If-None-Match", e.as_str())).collect();
-        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
+        let fetcher = self.fetcher(Duration::from_secs(1));
         let response = fetcher.get(kev::URL, &headers)?;
         if response.status == 304 && etag.is_some() {
             return Ok(());
@@ -149,7 +157,7 @@ impl Sync<'_> {
 
     /// A misspelt or renamed project must not hide the news of the others.
     fn github(&self, store: &mut Storage) -> Result<(), Stop> {
-        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
+        let fetcher = self.fetcher(Duration::from_secs(1));
         let mut failed = None;
         for repository in &self.config.watch.repositories {
             (self.progress)(&format!("{repository}: advisories on GitHub"));
@@ -194,7 +202,7 @@ impl Sync<'_> {
         let version = env!("CARGO_PKG_VERSION");
         let etag = cursor.etag.filter(|_| cursor.read_by == version);
         let headers: Vec<_> = etag.iter().map(|e| ("If-None-Match", e.as_str())).collect();
-        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
+        let fetcher = self.fetcher(Duration::from_secs(1));
         let response = fetcher.get(url, &headers)?;
         if response.status == 304 && etag.is_some() {
             return Ok(());
@@ -222,33 +230,46 @@ impl Sync<'_> {
 
     fn cve(&self, store: &mut Storage, counts: &mut Counts) -> Result<(), Stop> {
         let queue = store.cve_queue(self.clock.now(), CVE_LIMIT)?;
-        if queue.is_empty() {
-            return Ok(());
-        }
+        self.read_records(store, &queue, counts)
+    }
+
+    fn read_records(
+        &self,
+        store: &mut Storage,
+        queue: &[String],
+        counts: &mut Counts,
+    ) -> Result<(), Stop> {
         let total = queue.len();
         let watched = self.config.watch.technologies();
-        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_millis(100));
+        let fetcher = self.fetcher(Duration::from_millis(100));
         let mut malformed = 0;
-        for (index, id) in queue.iter().enumerate() {
-            if index % 100 == 0 {
-                (self.progress)(&format!("cve.org: {total} records, {index} done"));
+        for (index, ids) in queue.chunks(CVE_TOGETHER).enumerate() {
+            if index % 25 == 0 {
+                let done = index * CVE_TOGETHER;
+                (self.progress)(&format!("cve.org: {total} records, {done} done"));
             }
-            let Some(url) = cve::url(id) else { continue };
-            let response = fetcher.get(&url, &[]);
+            let asked: Vec<(&String, String)> = ids
+                .iter()
+                .filter_map(|id| Some((id, cve::url(id)?)))
+                .collect();
+            let urls: Vec<_> = asked.iter().map(|(_, url)| url.clone()).collect();
+            let answers = fetcher.get_all(&urls);
             let now = self.clock.now();
-            match response {
-                // Reserved, but not public yet.
-                Err(FetchError::Malformed(m)) if m == "HTTP 404" => {}
-                Err(error) => return Err(error.into()),
-                Ok(response) => match cve::parse(&response.body) {
-                    Ok(record) if record.cve == *id => {
-                        let none = None::<&ProjectCursor>;
-                        counts.add(store.save("cve", &[record], &watched, none, now)?);
-                    }
-                    _ => malformed += 1,
-                },
+            for ((id, _), response) in asked.iter().zip(answers) {
+                match response {
+                    // Reserved, but not public yet.
+                    Err(FetchError::Malformed(m)) if m == "HTTP 404" => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(response) => match cve::parse(&response.body) {
+                        Ok(record) if record.cve == **id => {
+                            let none = None::<&ProjectCursor>;
+                            counts.add(store.save("cve", &[record], &watched, none, now)?);
+                        }
+                        _ => malformed += 1,
+                    },
+                }
+                store.mark_cve_checked(id, now)?;
             }
-            store.mark_cve_checked(id, now)?;
         }
         if malformed > 0 {
             let message = format!("{malformed} records could not be read");
@@ -257,10 +278,58 @@ impl Sync<'_> {
         Ok(())
     }
 
+    /// Reads the cve.org records of these advisories, unless that was done
+    /// this week. A source that does not answer only means fewer details.
+    pub fn records(&self, store: &mut Storage, ids: &HashSet<String>) -> Result<usize> {
+        if !self.config.sources.cve.enabled {
+            return Ok(0);
+        }
+        let mut queue = store.cve_queue(self.clock.now(), u32::MAX)?;
+        queue.retain(|id| ids.contains(id));
+        if !queue.is_empty() {
+            forgive(self.read_records(store, &queue, &mut Counts::default()))?;
+        }
+        Ok(queue.len())
+    }
+
+    /// The same at NVD, for the few that no other source has versions for.
+    pub fn nvd_records(
+        &self,
+        store: &mut Storage,
+        ids: &HashSet<String>,
+        limit: usize,
+    ) -> Result<usize> {
+        if !self.config.sources.nvd.enabled {
+            return Ok(0);
+        }
+        let mut queue = store.refresh_queue(self.clock.now(), u32::MAX)?;
+        queue.retain(|id| ids.contains(id));
+        queue.truncate(limit);
+        if !queue.is_empty() {
+            let looked_up = self.look_up(&self.nvd_client(), store, &queue, &mut Counts::default());
+            forgive(looked_up.map(|_| ()))?;
+        }
+        Ok(queue.len())
+    }
+
+    /// EPSS estimates of these advisories.
+    pub fn likelihoods(&self, store: &mut Storage, ids: &HashSet<String>) -> Result<()> {
+        if !self.config.sources.epss.enabled || ids.is_empty() {
+            return Ok(());
+        }
+        let mut ids: Vec<_> = ids.iter().cloned().collect();
+        ids.sort();
+        forgive(self.estimate(store, &ids))
+    }
+
     fn epss(&self, store: &mut Storage) -> Result<(), Stop> {
-        (self.progress)("EPSS exploitation estimates");
-        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
         let ids: Vec<_> = store.advisories()?.into_iter().map(|a| a.id).collect();
+        self.estimate(store, &ids)
+    }
+
+    fn estimate(&self, store: &mut Storage, ids: &[String]) -> Result<(), Stop> {
+        (self.progress)("EPSS exploitation estimates");
+        let fetcher = self.fetcher(Duration::from_secs(1));
         for batch in ids.chunks(epss::BATCH) {
             let response = fetcher.get(&epss::url(batch), &[])?;
             let rows = epss::parse(&response.body).map_err(FetchError::Malformed)?;
@@ -271,7 +340,7 @@ impl Sync<'_> {
 
     fn lifecycle(&self, store: &mut Storage) -> Result<(), Stop> {
         (self.progress)("Supported releases");
-        let fetcher = Fetcher::new(self.transport, self.clock, Duration::from_secs(1));
+        let fetcher = self.fetcher(Duration::from_secs(1));
         for technology in self.config.watch.technologies() {
             let response = fetcher.get(lifecycle::url(technology), &[])?;
             let branches = lifecycle::parse(technology, &response.body)
@@ -281,16 +350,20 @@ impl Sync<'_> {
         Ok(())
     }
 
-    fn nvd(&self, store: &mut Storage, counts: &mut Counts) -> Result<(), Stop> {
+    fn nvd_client(&self) -> NvdClient<'_> {
         // NVD's published limits: 5 requests per 30 s, or 50 with a key.
         let gap = match self.nvd_key {
             Some(_) => Duration::from_millis(700),
             None => Duration::from_millis(6500),
         };
-        let client = NvdClient {
-            fetcher: Fetcher::new(self.transport, self.clock, gap),
+        NvdClient {
+            fetcher: self.fetcher(gap),
             key: self.nvd_key,
-        };
+        }
+    }
+
+    fn nvd(&self, store: &mut Storage, counts: &mut Counts) -> Result<(), Stop> {
+        let client = self.nvd_client();
         let watched = self.config.watch.technologies();
         let target = self.clock.now();
         let mut cursor: NvdCursor = store.cursor("nvd")?;
@@ -311,24 +384,45 @@ impl Sync<'_> {
 
         let queue =
             store.refresh_queue(target, REFRESH_LIMIT[usize::from(self.nvd_key.is_some())])?;
-        if !queue.is_empty() {
-            (self.progress)(&format!("NVD: {} individual lookups", queue.len()));
-        }
-        for cve in queue {
-            let mut page = client.page(&nvd::cve_url(&cve))?;
-            malformed += page.malformed;
-            page.candidates.retain(|c| c.cve == cve);
-            let now = self.clock.now();
-            let none = None::<&NvdCursor>;
-            counts.add(store.save("nvd", &page.candidates, &watched, none, now)?);
-            store.mark_checked(&cve, now)?;
-        }
-
+        malformed += self.look_up(&client, store, &queue, counts)?;
         if malformed > 0 {
             let message = format!("{malformed} records could not be read and will be retried");
             return Err(FetchError::Malformed(message).into());
         }
         Ok(())
+    }
+
+    /// Returns the number of unreadable records.
+    fn look_up(
+        &self,
+        client: &NvdClient,
+        store: &mut Storage,
+        queue: &[String],
+        counts: &mut Counts,
+    ) -> Result<u32, Stop> {
+        let watched = self.config.watch.technologies();
+        let mut malformed = 0;
+        if !queue.is_empty() {
+            (self.progress)(&format!("NVD: {} individual lookups", queue.len()));
+        }
+        for cve in queue {
+            let mut page = client.page(&nvd::cve_url(cve))?;
+            malformed += page.malformed;
+            page.candidates.retain(|c| c.cve == *cve);
+            let now = self.clock.now();
+            let none = None::<&NvdCursor>;
+            counts.add(store.save("nvd", &page.candidates, &watched, none, now)?);
+            store.mark_checked(cve, now)?;
+        }
+        Ok(malformed)
+    }
+}
+
+/// Lets a source fail, but not this computer.
+fn forgive(result: Result<(), Stop>) -> Result<()> {
+    match result {
+        Err(Stop::Local(error)) => Err(error),
+        Ok(()) | Err(Stop::Fetch(_)) => Ok(()),
     }
 }
 

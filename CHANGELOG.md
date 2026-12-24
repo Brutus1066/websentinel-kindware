@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.0
+
+- **`websentinel` alone finds the PHP, Apache and nginx on this computer and checks them.** It reads the package manager's records and the program files, and starts none of them. `init` and `sync` are no longer needed first.
+- **A first answer takes about 20 seconds instead of five minutes.** A check downloads only what it needs. Compared with the full download on 27 releases, it lists the same flaws. `--offline` uses what is there.
+- **Fixed: PHP packages by Ondřej Surý for Ubuntu could look safe.** Versions such as `8.3.14-1+ubuntu24.04.1+deb.sury.org+1` were judged by Ubuntu's records, which are about another package: 1 known flaw instead of 64. They now count as the release they are. Please check them again.
+- Versions can be pasted as programs print them: `nginx/1.26.3`, `PHP 8.4.11 (cli)`, or a whole `Server` line. `apache=` and `httpd=` work too.
+- Packages of Alpine, AlmaLinux, Rocky and Red Hat are judged by their own fixes. Debian and Ubuntu versions that name their release no longer need `--distribution`.
+- It says when a distribution itself no longer gets fixes, and for packages on this computer the command that updates them.
+- `watch` and the dashboard include this computer. `this_computer = false` in the settings turns that off.
+- **Changed exit codes**, now the same as in the other Kindware tools: 0 nothing, 1 flaws found (was 4), 2 could not check (was 1, 2 or 3).
+- `check --jsonl` prints the findings in the format all Kindware tools share.
+- Builds for macOS, and installers for Linux, macOS and Windows.
+- `sync` takes about half as long.
+
 ## 0.3.0
 
 - `watch` syncs and checks your sites on a timer and says what is new, once. Desktop, Discord, Slack and ntfy notifications are optional.

@@ -34,14 +34,21 @@ fn init_is_repeatable_and_keeps_your_settings() {
 }
 
 #[test]
-fn says_what_to_do_before_init() {
+fn works_without_init_and_says_what_is_missing() {
     let dir = tempfile::tempdir().unwrap();
-    for args in [&["sync"][..], &["advisory", "list"], &["doctor"]] {
+    for args in [&["advisory", "list"][..], &["report", "export"]] {
         let output = run(dir.path(), args);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(stderr(&output).contains("websentinel init"));
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr(&output).contains("run `websentinel sync` first"));
     }
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // Nothing was downloaded, so nothing may look safe.
+    let output = run(dir.path(), &["check", "--offline", "nginx/1.30.9"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    let text = stdout(&output);
+    assert!(text.contains("NOT CHECKED: nginx 1.30.9"), "{text}");
+    assert!(!text.contains("No known flaw"), "{text}");
+    // A settings file is only made when asked for.
+    assert!(!dir.path().join("websentinel.toml").exists());
 }
 
 #[test]
@@ -58,13 +65,8 @@ fn invalid_configuration_exits_with_2() {
 }
 
 #[test]
-fn never_synced_is_not_presented_as_safe() {
+fn doctor_warns_when_never_synced_and_keeps_the_key_secret() {
     let dir = tempfile::tempdir().unwrap();
-    run(dir.path(), &["init"]);
-    let list = stdout(&run(dir.path(), &["advisory", "list"]));
-    assert!(list.contains("does not prove you are safe"), "{list}");
-    assert!(list.contains("WARNING nvd: never"), "{list}");
-
     let doctor = run(dir.path(), &["doctor"]);
     assert_eq!(doctor.status.code(), Some(1));
     let text = stdout(&doctor);
@@ -108,7 +110,7 @@ fn show_and_reports_work_and_never_overwrite() {
     assert!(show.contains("EXPLOITED"), "{show}");
     assert!(show.contains("nginx fixed in 1.30.7 and 1.31.9"), "{show}");
     let missing = run(dir.path(), &["--demo", "advisory", "show", "CVE-1900-7777"]);
-    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(missing.status.code(), Some(2));
 
     let file = dir.path().join("report.html");
     let name = file.to_str().unwrap();
@@ -118,7 +120,7 @@ fn show_and_reports_work_and_never_overwrite() {
     assert_eq!(run(dir.path(), &args).status.code(), Some(0));
     assert!(std::fs::read_to_string(&file).unwrap().contains("DEMO"));
     std::fs::write(&file, "mine").unwrap();
-    assert_eq!(run(dir.path(), &args).status.code(), Some(1));
+    assert_eq!(run(dir.path(), &args).status.code(), Some(2));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
     let mut forced = args.to_vec();
     forced.push("--force");
@@ -134,11 +136,11 @@ fn show_and_reports_work_and_never_overwrite() {
 }
 
 #[test]
-fn check_exits_with_4_when_something_is_found() {
+fn check_exits_with_1_when_something_is_found() {
     let dir = tempfile::tempdir().unwrap();
     let output = run(dir.path(), &["--demo", "check"]);
     let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(4), "{text}");
+    assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(
         text.contains("UPDATE to 8.2.36, which fixes all 2"),
         "{text}"
@@ -184,4 +186,64 @@ fn site_mistakes_are_found_when_reading_the_configuration() {
         error.contains("site \"shop\"") && error.contains("distribution"),
         "{error}"
     );
+}
+
+#[test]
+fn without_a_command_it_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(dir.path(), &["--demo"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout(&output),
+        stdout(&run(dir.path(), &["--demo", "check"]))
+    );
+}
+
+#[test]
+fn versions_can_be_pasted() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = run(dir.path(), &["--demo", "check", "php=8.2.34"]);
+    for pasted in [
+        &["PHP 8.2.34 (cli) (built: Aug  3 2025 07:32:21) (NTS)"][..],
+        &["PHP", "8.2.34", "(cli)"],
+        &["PHP/8.2.34"],
+        &["php=PHP 8.2.34 (cli)"],
+    ] {
+        let mut args = vec!["--demo", "check"];
+        args.extend(pasted);
+        assert_eq!(
+            stdout(&run(dir.path(), &args)),
+            stdout(&plain),
+            "{pasted:?}"
+        );
+    }
+    let banner = ["--demo", "check", "Apache/2.4.65 (Debian) PHP/8.2.34"];
+    let text = stdout(&run(dir.path(), &banner));
+    assert!(text.contains("apache-httpd 2.4.65"), "{text}");
+    assert!(text.contains("Debian may have fixed some"), "{text}");
+    assert!(text.contains("php 8.2.34"), "{text}");
+
+    let wrong = run(dir.path(), &["--demo", "check", "mysql=8.4.1"]);
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(
+        stderr(&wrong).contains("choose from: php"),
+        "{}",
+        stderr(&wrong)
+    );
+}
+
+#[test]
+fn json_lines_are_the_shared_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(dir.path(), &["--demo", "check", "php=8.2.34", "--jsonl"]);
+    assert_eq!(output.status.code(), Some(1));
+    let lines: Vec<serde_json::Value> = stdout(&output)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["schema"], "kindware.finding/1");
+    assert_eq!(lines[0]["kind"], "known-flaw");
+    assert_eq!(lines[0]["subject"], "php 8.2.34");
+    assert_ne!(lines[0]["id"], lines[1]["id"]);
 }

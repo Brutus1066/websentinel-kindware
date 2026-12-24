@@ -103,7 +103,7 @@ pub fn check(
     as_json: bool,
     out: &mut impl Write,
 ) -> Result<bool> {
-    let fetcher = Fetcher::new(transport, clock, Duration::from_millis(50));
+    let fetcher = Fetcher::new(transport, clock, Duration::from_millis(50)).urgent(true);
     let ids = osv::libraries(&fetcher, &contents.libraries)?;
     let mut records = BTreeMap::new();
     for id in ids.iter().flatten() {
@@ -195,7 +195,7 @@ pub fn check(
     if store.is_none() {
         writeln!(
             out,
-            "Run `websentinel init` and `websentinel sync` to also see which are being exploited."
+            "Run `websentinel sync` once to also see which are being exploited."
         )?;
     }
     Ok(!rows.is_empty())
